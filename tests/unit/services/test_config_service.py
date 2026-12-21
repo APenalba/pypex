@@ -87,7 +87,7 @@ class TestConfigService:
         test_config = {
             "verbose": True,
             "new_setting": "test_value",
-            "thresholds": {"new_metric": {"low": 1, "high": 5}},
+            "thresholds": {"new_metric": {"low": 1, "medium": 3, "high": 5}},
         }
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp_file:
@@ -506,7 +506,7 @@ class TestConfigServiceDeepCopyAndYaml:
         snapshot["logging"]["console_level"] = "CHANGED"
         snapshot["ignore_patterns"].append("**/extra/**")
 
-        assert config.get("logging.console_level") == "INFO"
+        assert config.get("logging.console_level") == "WARNING"
         assert "**/extra/**" not in config.get("ignore_patterns")
 
     @pytest.mark.parametrize("suffix", [".yaml", ".yml"])
@@ -581,7 +581,7 @@ class TestConfigServiceIsolation:
         config.get("logging")["console_level"] = "DEBUG"
         config.get("thresholds")["x"] = {"low": 1, "medium": 2, "high": 3}
 
-        assert config.get("logging.console_level") == "INFO"
+        assert config.get("logging.console_level") == "WARNING"
         assert config.get("thresholds") == {}
 
     def test_dotted_get_returns_copy(self):
@@ -747,7 +747,7 @@ class TestLoadFromPyproject:
         assert config.get("ignore_patterns") == ["**/build/**"]
         assert config.get("thresholds.cyclomatic_complexity.medium") == 15
         # Lo que no define el archivo conserva su valor por defecto
-        assert config.get("logging.console_level") == "INFO"
+        assert config.get("logging.console_level") == "WARNING"
 
     def test_load_from_pyproject_without_table_raises(self, tmp_path):
         path = tmp_path / "pyproject.toml"
@@ -780,10 +780,15 @@ class TestHasPypexTable:
         path.write_text(_PYPROJECT_WITHOUT_TABLE, encoding="utf-8")
         assert has_pypex_table(path) is False
 
-    def test_false_for_invalid_toml(self, tmp_path):
+    def test_false_for_invalid_toml_without_pypex_table(self, tmp_path):
+        path = tmp_path / "pyproject.toml"
+        path.write_text("[project\n", encoding="utf-8")
+        assert has_pypex_table(path) is False
+
+    def test_true_for_invalid_toml_mentioning_pypex_table(self, tmp_path):
         path = tmp_path / "pyproject.toml"
         path.write_text("[tool.pypex\n", encoding="utf-8")
-        assert has_pypex_table(path) is False
+        assert has_pypex_table(path) is True
 
     def test_false_for_missing_file(self, tmp_path):
         assert has_pypex_table(tmp_path / "pyproject.toml") is False
@@ -845,10 +850,16 @@ class TestDiscoverConfigFile:
 
         assert discover_config_file(repo / "src" / "pkg") == config.resolve()
 
-    def test_invalid_pyproject_is_skipped(self, repo):
-        (repo / "src" / "pyproject.toml").write_text("[tool.pypex\n", encoding="utf-8")
+    def test_invalid_unrelated_pyproject_is_skipped(self, repo):
+        (repo / "src" / "pyproject.toml").write_text("[project\n", encoding="utf-8")
 
         assert discover_config_file(repo / "src" / "pkg") is None
+
+    def test_invalid_pypex_pyproject_is_discovered_to_fail_loudly(self, repo):
+        broken = repo / "src" / "pyproject.toml"
+        broken.write_text("[tool.pypex]\nmin_score = 99\n= broken\n", encoding="utf-8")
+
+        assert discover_config_file(repo / "src" / "pkg") == broken.resolve()
 
     def test_yaml_in_same_directory_beats_pyproject(self, repo):
         (repo / "pyproject.toml").write_text(_PYPROJECT_WITH_TABLE, encoding="utf-8")

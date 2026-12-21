@@ -12,6 +12,7 @@ from typing import Any, Protocol
 try:
     from rich.console import Console
     from rich.logging import RichHandler
+    from rich.markup import escape as _rich_escape
     from rich.panel import Panel
     from rich.progress import (
         BarColumn,
@@ -26,6 +27,7 @@ try:
 except ImportError:
     RichHandler = None  # type: ignore
     Console = None  # type: ignore
+    _rich_escape = None  # type: ignore
     Panel = None  # type: ignore
     Table = None  # type: ignore
     _RICH_AVAILABLE = False
@@ -37,6 +39,28 @@ try:
     _TQDM_AVAILABLE = True
 except ImportError:
     _TQDM_AVAILABLE = False
+
+
+# Formato por defecto de los logs (archivo y consola sin Rich)
+DEFAULT_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+DEFAULT_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# Nivel de consola por defecto de la librería: solo avisos y errores (el CLI
+# mantiene WARNING cuando el reporte sale por stdout —console o markdown sin
+# --output— y usa INFO por stderr cuando escribe a archivo salvo que el usuario
+# configure otro nivel).
+DEFAULT_CONSOLE_LEVEL = logging.WARNING
+
+
+def escape_markup(text: object) -> str:
+    """``text`` como cadena con el marcado de Rich escapado (``[`` -> ``\\[``).
+
+    Las cadenas dinámicas (rutas como ``out[1].html``, mensajes de error...) se
+    escapan antes de interpolarlas en texto con marcado: así nunca se interpretan como
+    etiquetas (``MarkupError`` o corchetes que desaparecen).
+    """
+    value = str(text)
+    return _rich_escape(value) if _RICH_AVAILABLE else value
 
 
 def _normalize_log_level(level: int | str, default: int = logging.INFO) -> int:
@@ -58,23 +82,21 @@ def _get_logging_config() -> dict[str, Any]:
 
         return {
             "console_level": _normalize_log_level(
-                config.get("logging.console_level", logging.INFO), logging.INFO
+                config.get("logging.console_level", DEFAULT_CONSOLE_LEVEL), DEFAULT_CONSOLE_LEVEL
             ),
             "file_level": _normalize_log_level(
                 config.get("logging.file_level", logging.DEBUG), logging.DEBUG
             ),
-            "format": config.get(
-                "logging.format", "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-            ),
-            "date_format": config.get("logging.date_format", "%Y-%m-%d %H:%M:%S"),
+            "format": config.get("logging.format") or DEFAULT_LOG_FORMAT,
+            "date_format": config.get("logging.date_format") or DEFAULT_DATE_FORMAT,
         }
     except ImportError:
         # Fallback si ConfigService no está disponible
         return {
-            "console_level": logging.INFO,
+            "console_level": DEFAULT_CONSOLE_LEVEL,
             "file_level": logging.DEBUG,
-            "format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-            "date_format": "%Y-%m-%d %H:%M:%S",
+            "format": DEFAULT_LOG_FORMAT,
+            "date_format": DEFAULT_DATE_FORMAT,
         }
 
 
@@ -226,9 +248,12 @@ def _new_rich_progress() -> "Progress":
         TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
         TimeRemainingColumn(),
         TimeElapsedColumn(),
-        # La interfaz de progreso va a stderr: stdout queda para el reporte
+        # La interfaz de progreso va a stderr: stdout queda para el reporte,
+        # y no se redirige stderr para no reemplazar sys.stderr por FileProxy
+        # mientras Astroid inspecciona módulos del proyecto.
         console=Console(stderr=True),
         redirect_stdout=False,
+        redirect_stderr=False,
         transient=True,
     )
 
@@ -351,6 +376,11 @@ class RichPresentationService:
 
     Los errores van a ``error_console`` (stderr por defecto) para que no se mezclen con
     la salida normal cuando esta se redirige o se procesa con otras herramientas.
+
+    Los mensajes de ``print_success``/``print_info``/``print_warning``/``print_error``
+    son texto plano: su marcado de Rich se escapa (una ruta como ``out[1].html`` se
+    muestra tal cual). Para texto con marcado deliberado se usan paneles y tablas, con
+    ``escape_markup`` en las partes dinámicas.
     """
 
     def __init__(self, console: Console | None = None, error_console: Console | None = None):
@@ -359,19 +389,19 @@ class RichPresentationService:
 
     def print_success(self, message: str, **kwargs) -> None:
         """Imprime un mensaje de éxito."""
-        self.console.print(f"✅ [bold green]{message}[/bold green]", **kwargs)
+        self.console.print(f"✅ [bold green]{escape_markup(message)}[/bold green]", **kwargs)
 
     def print_info(self, message: str, **kwargs) -> None:
         """Imprime un mensaje informativo."""
-        self.console.print(f"ℹ️ [cyan]{message}[/cyan]", **kwargs)
+        self.console.print(f"ℹ️ [cyan]{escape_markup(message)}[/cyan]", **kwargs)
 
     def print_warning(self, message: str, **kwargs) -> None:
         """Imprime un mensaje de advertencia."""
-        self.console.print(f"⚠️ [yellow]{message}[/yellow]", **kwargs)
+        self.console.print(f"⚠️ [yellow]{escape_markup(message)}[/yellow]", **kwargs)
 
     def print_error(self, message: str, **kwargs) -> None:
         """Imprime un mensaje de error en la consola de errores (stderr)."""
-        self.error_console.print(f"❌ [bold red]{message}[/bold red]", **kwargs)
+        self.error_console.print(f"❌ [bold red]{escape_markup(message)}[/bold red]", **kwargs)
 
     @staticmethod
     def create_table(title: str = "", **kwargs) -> Table:
@@ -603,6 +633,38 @@ def get_logger(name: str, log_file: str | Path | None = None) -> logging.Logger:
     return logger
 
 
+def release_logger(name: str) -> None:
+    """Olvida el archivo explícito de ``name`` y cierra sus handlers propios.
+
+    Un logger ``pypex.*`` vuelve a propagar al padre; el resto queda sin handlers.
+    """
+    _explicit_log_files.pop(name, None)
+    logger = _loggers.pop(name, None)
+    if logger is not None:
+        _close_handlers(logger)
+        if _is_pypex_child(logger):
+            logger.propagate = True
+            logger.setLevel(logging.NOTSET)
+            _loggers[name] = logger
+
+
+def reset_logging() -> None:
+    """Devuelve el logging de PyPex a su estado inicial (sin handlers ni archivos).
+
+    Cierra todos los handlers (también los ``FileHandler``), olvida el archivo activo y
+    los archivos explícitos. La CLI lo llama al empezar cada invocación para que dos
+    ejecuciones en un mismo proceso no compartan handlers ni archivos de log.
+    """
+    global _active_log_file
+    _active_log_file = None
+    for name in list(_explicit_log_files):
+        release_logger(name)
+    parent = logging.getLogger(_PARENT_LOGGER_NAME)
+    _close_handlers(parent)
+    parent.setLevel(logging.NOTSET)
+    _ensure_parent_logger()
+
+
 def _close_handlers(logger: logging.Logger) -> None:
     """Quita y cierra todos los handlers de un logger."""
     for handler in logger.handlers[:]:
@@ -615,9 +677,16 @@ def _is_pypex_child(logger: logging.Logger) -> bool:
 
 
 def _ensure_parent_logger() -> None:
-    """Configura el logger padre ``pypex`` si todavía no tiene handlers."""
-    if not logging.getLogger(_PARENT_LOGGER_NAME).handlers:
-        _configure_parent_logger()
+    """Aísla el logger padre ``pypex`` del logger raíz sin instalar handlers.
+
+    Importar un módulo de PyPex no crea handlers ni consolas: hasta que se llama a
+    ``configure_logging`` el padre no propaga a la raíz (no duplica los mensajes en
+    los handlers de la aplicación) y, al no tener handlers, Python usa su
+    ``logging.lastResort``, que solo muestra avisos y errores en stderr.
+    """
+    parent = logging.getLogger(_PARENT_LOGGER_NAME)
+    if not parent.handlers:
+        parent.propagate = False
 
 
 def _configure_parent_logger(logging_config: dict[str, Any] | None = None) -> None:
@@ -650,13 +719,23 @@ def _full_formatter(logging_config: dict[str, Any]) -> logging.Formatter:
     return logging.Formatter(fmt=logging_config["format"], datefmt=logging_config["date_format"])
 
 
+def _console_formatter(logging_config: dict[str, Any]) -> logging.Formatter:
+    """Formato de la consola con Rich.
+
+    Rich ya muestra el nivel, así que con el formato por defecto solo se emite el
+    mensaje; un ``logging.format`` personalizado se respeta tal cual.
+    """
+    if logging_config["format"] == DEFAULT_LOG_FORMAT:
+        return logging.Formatter("%(message)s")
+    return _full_formatter(logging_config)
+
+
 def _build_console_handler(level: int, logging_config: dict[str, Any]) -> logging.Handler:
     """Handler de consola (stderr): Rich si está disponible, ``StreamHandler`` si no."""
     handler: logging.Handler
-    # Formato simplificado para Rich, completo para StreamHandler
     if _RICH_AVAILABLE:
         handler = RichHandler(console=Console(stderr=True), show_time=False, show_path=False)
-        formatter = logging.Formatter("%(message)s")
+        formatter = _console_formatter(logging_config)
     else:
         handler = logging.StreamHandler(sys.stderr)
         formatter = _full_formatter(logging_config)
@@ -686,7 +765,7 @@ def _configure_direct_logger(
     if logging_config is None:
         logging_config = _get_logging_config()
     effective_log_file = log_file if log_file is not None else _active_log_file
-    console_level = _normalize_log_level(logging_config["console_level"], logging.INFO)
+    console_level = _normalize_log_level(logging_config["console_level"], DEFAULT_CONSOLE_LEVEL)
     file_level = _normalize_log_level(logging_config["file_level"], logging.DEBUG)
 
     # Limpiar handlers existentes (cerrándolos para no filtrar descriptores)

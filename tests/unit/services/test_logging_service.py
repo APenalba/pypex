@@ -556,7 +556,7 @@ def test_logging_config_falls_back_to_defaults_without_config_service(monkeypatc
 
     config = logging_service._get_logging_config()
 
-    assert config["console_level"] == logging.INFO
+    assert config["console_level"] == logging.WARNING
     assert config["file_level"] == logging.DEBUG
     assert "%(message)s" in config["format"]
 
