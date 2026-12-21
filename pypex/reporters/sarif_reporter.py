@@ -31,6 +31,8 @@ from typing import Any
 from urllib.parse import quote
 
 from pypex import __version__
+from pypex.core._metric_values import resolve_metric
+from pypex.core._thresholds import extra_metrics_in_results
 from pypex.core.results import (
     AnalysisError,
     EntityAnalysisResult,
@@ -40,7 +42,7 @@ from pypex.core.results import (
 )
 from pypex.core.results_processor import ResultsProcessor
 from pypex.reporters._json_analysis import json_default, strict_json
-from pypex.reporters._labels import metric_display_name
+from pypex.reporters._labels import format_metric_reading, metric_display_name
 from pypex.reporters._quality import finite_or_none
 from pypex.services.logging_service import get_logger
 
@@ -144,7 +146,7 @@ class SARIFReporter:
     def build_sarif(self, analysis_results: ProjectAnalysisResult) -> dict[str, Any]:
         """Documento SARIF 2.1.0 completo como diccionario."""
         base = self._resolve_base()
-        rules = self._build_rules()
+        rules = self._build_rules(analysis_results)
         rule_index = {rule["id"]: index for index, rule in enumerate(rules)}
 
         results = [
@@ -165,7 +167,7 @@ class SARIFReporter:
                     "rules": rules,
                 }
             },
-            "originalUriBaseIds": {SRCROOT: {"uri": base.as_uri().rstrip("/") + "/"}},
+            "originalUriBaseIds": {SRCROOT: {"uri": _base_uri(base)}},
             "invocations": [self._invocation(analysis_results)],
             "results": results,
             "properties": {
@@ -187,24 +189,39 @@ class SARIFReporter:
             logger.warning(f"No se pudo consultar el registro de métricas: {e}")
             return []
 
-    def _build_rules(self) -> list[dict[str, Any]]:
-        """Una regla por métrica registrada, más la de errores de parseo."""
+    @staticmethod
+    def _rule_entry(name: str, description: str = "") -> dict[str, Any]:
+        display_name = metric_display_name(name)
+        return {
+            "id": metric_rule_id(name),
+            "name": name,
+            "shortDescription": {"text": display_name},
+            "fullDescription": {"text": description or display_name},
+            "defaultConfiguration": {"level": "warning"},
+            "helpUri": INFORMATION_URI,
+            "properties": {"tags": ["maintainability", "complexity"]},
+        }
+
+    def _build_rules(
+        self, analysis_results: ProjectAnalysisResult | None = None
+    ) -> list[dict[str, Any]]:
+        """Una regla por métrica registrada (y las adicionales presentes), más parse-error."""
         rules: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for metric in self._registered_metrics():
             name = str(metric.name)
+            seen.add(name)
             description = str(getattr(metric, "description", "") or "").strip()
-            display_name = metric_display_name(name)
-            rules.append(
-                {
-                    "id": metric_rule_id(name),
-                    "name": name,
-                    "shortDescription": {"text": display_name},
-                    "fullDescription": {"text": description or display_name},
-                    "defaultConfiguration": {"level": "warning"},
-                    "helpUri": INFORMATION_URI,
-                    "properties": {"tags": ["maintainability", "complexity"]},
-                }
-            )
+            rules.append(self._rule_entry(name, description))
+        if analysis_results is not None:
+            for extra_name in extra_metrics_in_results(analysis_results, seen):
+                extra_metric = resolve_metric(extra_name)
+                description = (
+                    str(getattr(extra_metric, "description", "") or "").strip()
+                    if extra_metric is not None
+                    else ""
+                )
+                rules.append(self._rule_entry(extra_name, description))
         rules.append(
             {
                 "id": PARSE_ERROR_RULE_ID,
@@ -232,7 +249,10 @@ class SARIFReporter:
             alcanza la entidad en esa métrica (``medium``, ``high`` o ``very_high``).
         """
         levels = LEVELS[LEVELS.index(self.min_level) :]
-        metric_names = [str(metric.name) for metric in self._registered_metrics()]
+        registered_names = [str(metric.name) for metric in self._registered_metrics()]
+        metric_names = registered_names + extra_metrics_in_results(
+            analysis_results, set(registered_names)
+        )
         classified: dict[int, dict[str, tuple[float, str]]] = {}
         for level in levels:  # de menor a mayor: el último nivel alcanzado prevalece
             for metric_name in metric_names:
@@ -277,8 +297,9 @@ class SARIFReporter:
         location: _EntityLocation, metric_name: str, value: float, level: str
     ) -> dict[str, Any]:
         entity = location.entity
+        reading = format_metric_reading(metric_name, value, format_metric_value(value))
         message = (
-            f"{metric_display_name(metric_name)} = {format_metric_value(value)} en "
+            f"{reading} en "
             f"{_ENTITY_LABELS.get(entity.entity_type, entity.entity_type)} '{location.name}' "
             f"(nivel {_LEVEL_LABELS[level]})."
         )
@@ -377,17 +398,24 @@ class SARIFReporter:
     ) -> dict[str, Any]:
         """``artifactLocation`` del archivo: relativa a ``%SRCROOT%`` siempre que se pueda.
 
-        Una ruta relativa se toma tal cual (ya es relativa a la raíz); una absoluta se
-        expresa respecto a ``base`` y, si queda fuera de ella, como URI ``file://``.
+        Tanto las rutas relativas como las absolutas se resuelven y normalizan respecto
+        a ``base``; nunca se emiten segmentos ``..`` junto a ``%SRCROOT%`` (SARIF 2.1.0
+        §3.4.3). Las rutas que quedan fuera de ``base`` se expresan como URI ``file://``.
         """
-        path = Path(file_result.file_path) if file_result.file_path else Path(file_key)
-        if not path.is_absolute():
-            relative = PurePosixPath(path.as_posix())
-            return {"uri": _uri_path(relative), "uriBaseId": SRCROOT}
+        raw = str(file_result.file_path) if file_result.file_path is not None else ""
+        if raw not in ("", "."):
+            path = Path(file_result.file_path)
+        elif file_key:
+            path = Path(file_key)
+        else:
+            return {"uri": ""}
+        resolved = path.resolve()
         try:
-            relative = PurePosixPath(path.resolve().relative_to(base).as_posix())
+            relative = PurePosixPath(resolved.relative_to(base).as_posix())
         except ValueError:
-            return {"uri": path.resolve().as_uri()}
+            return {"uri": resolved.as_uri()}
+        if relative.as_posix() == "." or ".." in relative.parts:
+            return {"uri": resolved.as_uri()}
         return {"uri": _uri_path(relative), "uriBaseId": SRCROOT}
 
 
@@ -422,21 +450,36 @@ class _EntityLocation:
         return logical
 
 
+def _iter_qualified_entities(
+    entities: list[EntityAnalysisResult], prefix: str = ""
+) -> Iterator[tuple[EntityAnalysisResult, str]]:
+    """Recorre ``entities`` en preorden con nombre cualificado (``Outer.Inner.metodo``)."""
+    for entity in entities:
+        name = f"{prefix}.{entity.name}" if prefix else entity.name
+        yield entity, name
+        yield from _iter_qualified_entities(entity.children, name)
+
+
 def iter_analyzed_entities(
     analysis_results: ProjectAnalysisResult,
 ) -> Iterator[tuple[str, FileAnalysisResult, EntityAnalysisResult, str]]:
     """``(clave, archivo, entidad, nombre)`` de los archivos analizados correctamente.
 
-    Cada entidad va seguida de sus hijos; el nombre de un hijo lleva delante el de su
-    padre (``Clase.metodo``), como en los rankings de ``ResultsProcessor``.
+    Recorre recursivamente el árbol de entidades en preorden; cada hijo lleva delante
+    el nombre cualificado de sus ancestros (``Outer.Inner.metodo``), como en los
+    rankings de ``ResultsProcessor``.
     """
     for file_key, file_result in analysis_results.files.items():
         if not file_result.was_successful:
             continue
-        for entity in file_result.entities:
-            yield file_key, file_result, entity, entity.name
-            for child in entity.children:
-                yield file_key, file_result, child, f"{entity.name}.{child.name}"
+        for entity, name in _iter_qualified_entities(file_result.entities):
+            yield file_key, file_result, entity, name
+
+
+def _base_uri(base: Path) -> str:
+    """URI ``file://`` terminada en ``/``, válida también para la raíz ``/``."""
+    uri = base.as_uri()
+    return uri if uri.endswith("/") else f"{uri}/"
 
 
 def _uri_path(path: PurePosixPath) -> str:

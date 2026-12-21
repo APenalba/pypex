@@ -77,6 +77,15 @@ _MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]|~<>])")
 _BLOCK_MARKER = re.compile(r"^(\d+)([.)])|^([#=+-])")
 
 
+# Caracteres de control C0/C1 no imprimibles (salvo espacios que ya normaliza ``split``)
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _strip_control_chars(text: str) -> str:
+    """Escapa caracteres de control C0/C1 para no emitir secuencias de terminal en Markdown."""
+    return _CONTROL_CHARS.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
+
+
 def escape_markdown(text: Any, *, block: bool = False) -> str:
     """Texto literal para Markdown: sin formato accidental ni celdas rotas por ``|``.
 
@@ -85,7 +94,7 @@ def escape_markdown(text: Any, *, block: bool = False) -> str:
     línea). Con ``block`` escapa además un marcador de bloque inicial (``#``, ``-``,
     ``1.``...), necesario cuando el texto empieza una línea o un elemento de lista.
     """
-    value = " ".join(str(text).split())
+    value = _strip_control_chars(" ".join(str(text).split()))
     value = _MARKDOWN_SPECIAL.sub(r"\\\1", value.replace("&", "&amp;"))
     if not block:
         return value
@@ -98,7 +107,7 @@ def markdown_code(text: Any, *, in_table: bool = True) -> str:
     Dentro de una tabla GFM el ``|`` corta la celda incluso en un código en línea, así
     que se escapa como ``\\|`` (GFM lo muestra como ``|``).
     """
-    value = " ".join(str(text).split())
+    value = _strip_control_chars(" ".join(str(text).split()))
     longest = max((len(run) for run in re.findall(r"`+", value)), default=0)
     fence = "`" * (longest + 1)
     if in_table:
@@ -340,7 +349,16 @@ class MarkdownReporter:
         results: ProjectAnalysisResult,
     ) -> str:
         """Ruta POSIX relativa a ``base_path`` o, si no cabe, a la raíz del proyecto."""
-        path = Path(file_result.file_path) if file_result is not None else Path(file_key)
+        raw = (
+            str(file_result.file_path)
+            if file_result is not None and file_result.file_path is not None
+            else ""
+        )
+        path = (
+            Path(file_result.file_path)
+            if file_result is not None and raw not in ("", ".")
+            else Path(file_key)
+        )
         if not path.is_absolute():
             return path.as_posix()
         base = (self.base_path or Path.cwd()).resolve()

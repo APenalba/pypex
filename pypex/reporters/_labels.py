@@ -48,3 +48,18 @@ def metric_labels(metric_names: Any = None) -> dict[str, str]:
     """Nombre visible de cada métrica de ``metric_names`` (por defecto, todas las conocidas)."""
     names = METRIC_LABELS if metric_names is None else metric_names
     return {str(name): metric_display_name(name) for name in names}
+
+
+def format_metric_reading(metric_name: str, value: float, formatted_value: str) -> str:
+    """Etiqueta y lectura escalar de ``metric_name`` sin confundir el riesgo con el MI.
+
+    Para ``maintainability_index`` el escalar interno comparable con los umbrales es el
+    riesgo (``100 - MI``); presentarlo tras «Índice de mantenibilidad =» sería engañoso,
+    así que se muestra el índice real junto al riesgo.
+    """
+    label = metric_display_name(metric_name)
+    if metric_name == "maintainability_index":
+        mi = round(max(0.0, 100.0 - float(value)), 2)
+        mi_text = str(int(mi)) if mi.is_integer() else f"{mi:.2f}".rstrip("0").rstrip(".")
+        return f"{label} = {mi_text} (riesgo {formatted_value})"
+    return f"{label} = {formatted_value}"

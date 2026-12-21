@@ -137,6 +137,35 @@ class TestDocumentStructure:
         assert method.get("file") == "pkg/mod.py"
         assert method.get("line") == "5"
 
+    def test_recursive_depth2_entities_produce_qualified_testcases_and_failures(self):
+        bad_method = _entity(
+            "bad_method", {"cyclomatic_complexity": 55}, entity_type="method", line=6
+        )
+        inner_cls = _entity("Inner", {}, entity_type="class", line=3, children=[bad_method])
+        outer_cls = _entity("Outer", {}, entity_type="class", line=1, children=[inner_cls])
+        inner_fn = _entity("inner", {"cyclomatic_complexity": 25}, entity_type="function", line=15)
+        outer_fn = _entity(
+            "outer",
+            {"cyclomatic_complexity": 2},
+            entity_type="function",
+            line=10,
+            children=[inner_fn],
+        )
+        root = _parse(_project(_file("pkg/nested.py", outer_cls, outer_fn)))
+        suite = root.find("testsuite")
+        assert suite is not None
+
+        assert [case.get("name") for case in suite] == [
+            "Outer",
+            "Outer.Inner",
+            "Outer.Inner.bad_method",
+            "outer",
+            "outer.inner",
+        ]
+        assert _counters(suite) == (5, 2, 0)
+        assert _case(root, "Outer.Inner.bad_method").find("failure") is not None
+        assert _case(root, "outer.inner").find("failure") is not None
+
     def test_suite_counters_and_time(self, leveled_project):
         leveled_project.files["pkg/mod.py"].analysis_time_ms = 250.0
         suite = _parse(leveled_project).find("testsuite")
@@ -297,6 +326,39 @@ class TestPaths:
         assert root[0].get("name") == outside
         assert _case(root, "f").get("file") == outside
 
+    def test_base_path_makes_paths_relative_without_changing_cwd(self, tmp_path):
+        repo = tmp_path / "repo"
+        inside = str(repo / "pkg" / "mod.py")
+        outside = str(tmp_path / "other" / "ext.py")
+        project = _project(_file(inside, _entity("f", {})), _file(outside, _entity("g", {})))
+
+        root = _parse(project, base_path=repo)
+
+        assert _case(root, "f").get("file") == "pkg/mod.py"
+        assert _case(root, "g").get("file") == outside
+        assert {suite.get("name") for suite in root} == {"pkg/mod.py", outside}
+
+    def test_empty_file_path_does_not_resolve_to_dot(self):
+        file_result = FileAnalysisResult(
+            file_path=Path(""),
+            module_name="mod",
+            file_size=10,
+            line_count=5,
+            entities=[_entity("f", {})],
+        )
+        project = ProjectAnalysisResult(
+            project_name="pkg",
+            root_path=Path("pkg"),
+            analysis_timestamp="2026-01-01T00:00:00",
+            files={"": file_result},
+            total_files=1,
+        )
+
+        root = _parse(project)
+
+        assert root[0].get("name") == ""
+        assert _case(root, "f").get("file") == ""
+
 
 class TestEdgeCases:
     def test_empty_project(self):
@@ -351,6 +413,18 @@ class TestEdgeCases:
         error = _case(_parse(_project(broken)), "parse").find("error")
         assert error is not None
         assert error.get("message") == "[parser] Error sin descripción"
+
+    def test_global_error_component_control_characters_produce_valid_xml(self):
+        project = _project(
+            global_errors=[
+                AnalysisError("fail\x00msg", ErrorSeverity.CRITICAL, "comp\x00\x07bad"),
+            ]
+        )
+        root = _parse(project)
+        global_case = _case(root, "comp\ufffd\ufffdbad-1")
+        global_err = global_case.find("error")
+        assert global_err is not None
+        assert global_err.get("message") == "[comp\ufffd\ufffdbad] fail\ufffdmsg"
 
     def test_module_name_fallback_to_file_stem(self):
         file_result = _file("pkg/mod.py", _entity("f", {}))

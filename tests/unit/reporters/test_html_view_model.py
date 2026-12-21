@@ -2,7 +2,12 @@
 
 import pytest
 
-from pypex.core.results import ProjectAnalysisResult
+from pypex.core.results import (
+    EntityAnalysisResult,
+    FileAnalysisResult,
+    MetricsResult,
+    ProjectAnalysisResult,
+)
 from pypex.core.results_processor import ResultsProcessor
 from pypex.metrics.thresholds import get_threshold_config
 from pypex.reporters._quality import resolve_quality_reports
@@ -19,15 +24,6 @@ from pypex.reporters.html.view_model import (
 from pypex.services.config_service import get_config
 from tests.unit.core.test_results_processor import _project_with_entities
 from tests.unit.reporters.test_html_renderer import complex_project, xss_project
-
-
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
 
 
 def _build(results: ProjectAnalysisResult):
@@ -196,6 +192,137 @@ class TestLevelDistribution:
         assert builder._base_level({"cyclomatic_complexity": 1.0}, "function") == "low"
         assert builder._base_level({"cyclomatic_complexity": None}, "function") == "low"
         assert builder._base_level({}, "class") == "low"
+
+    def test_base_level_evaluates_non_table_metrics_like_abc_and_halstead(self, tmp_path):
+        # abc_metric low=15, medium=30 -> 20 is medium; halstead low=500, medium=2000 -> 800 is medium
+        fn_abc = EntityAnalysisResult(
+            name="fn_abc",
+            entity_type="function",
+            metrics=MetricsResult(
+                "fn_abc",
+                "function",
+                {"cyclomatic_complexity": 1, "abc_metric": {"magnitude": 20.0}},
+            ),
+            source_info={"line_start": 1},
+        )
+        fn_halstead = EntityAnalysisResult(
+            name="fn_halstead",
+            entity_type="function",
+            metrics=MetricsResult(
+                "fn_halstead",
+                "function",
+                {"cyclomatic_complexity": 1, "halstead": {"volume": 800.0}},
+            ),
+            source_info={"line_start": 10},
+        )
+        cls_dit = EntityAnalysisResult(
+            name="DeepClass",
+            entity_type="class",
+            metrics=MetricsResult(
+                "DeepClass",
+                "class",
+                {"inheritance_depth": {"dit": 2.0}},  # low=2, medium=4 -> medium
+            ),
+            source_info={"line_start": 20},
+        )
+        cls_non_class_metric = EntityAnalysisResult(
+            name="PlainClass",
+            entity_type="class",
+            metrics=MetricsResult(
+                "PlainClass",
+                "class",
+                {"abc_metric": {"magnitude": 20.0}},  # not a CLASS_LEVEL_METRIC
+            ),
+            source_info={"line_start": 30},
+        )
+        file_res = FileAnalysisResult(
+            file_path=tmp_path / "mod.py",
+            module_name="mod",
+            file_size=100,
+            line_count=40,
+            entities=[fn_abc, fn_halstead, cls_dit, cls_non_class_metric],
+        )
+        project = ProjectAnalysisResult(
+            project_name="p",
+            root_path=tmp_path,
+            analysis_timestamp="2026-01-01T00:00:00",
+            files={str(file_res.file_path): file_res},
+            total_files=1,
+            successful_files=1,
+        )
+
+        model = _build(project)
+        by_name = {e.name: e for e in model.files[0].entities}
+
+        assert by_name["fn_abc"].overall_level == "medium"
+        assert by_name["fn_halstead"].overall_level == "medium"
+        assert by_name["DeepClass"].overall_level == "medium"
+        assert by_name["PlainClass"].overall_level == "low"
+        assert model.level_distribution() == {"low": 1, "medium": 3, "high": 0, "very_high": 0}
+
+    def test_recursive_depth2_entities_match_total_entities_and_distribution(self, tmp_path):
+        bad_method = EntityAnalysisResult(
+            name="bad_method",
+            entity_type="method",
+            metrics=MetricsResult("bad_method", "method", {"cyclomatic_complexity": 55}),
+            source_info={"line_start": 6},
+        )
+        inner_cls = EntityAnalysisResult(
+            name="Inner",
+            entity_type="class",
+            metrics=MetricsResult("Inner", "class", {}),
+            children=[bad_method],
+            source_info={"line_start": 3},
+        )
+        outer_cls = EntityAnalysisResult(
+            name="Outer",
+            entity_type="class",
+            metrics=MetricsResult("Outer", "class", {}),
+            children=[inner_cls],
+            source_info={"line_start": 1},
+        )
+        inner_fn = EntityAnalysisResult(
+            name="inner",
+            entity_type="function",
+            metrics=MetricsResult("inner", "function", {"cyclomatic_complexity": 25}),
+            source_info={"line_start": 15},
+        )
+        outer_fn = EntityAnalysisResult(
+            name="outer",
+            entity_type="function",
+            metrics=MetricsResult("outer", "function", {"cyclomatic_complexity": 2}),
+            children=[inner_fn],
+            source_info={"line_start": 10},
+        )
+        file_res = FileAnalysisResult(
+            file_path=tmp_path / "nested.py",
+            module_name="nested",
+            file_size=100,
+            line_count=20,
+            entities=[outer_cls, outer_fn],
+        )
+        project = ProjectAnalysisResult(
+            project_name="p",
+            root_path=tmp_path,
+            analysis_timestamp="2026-01-01T00:00:00",
+            files={str(file_res.file_path): file_res},
+            total_files=1,
+            successful_files=1,
+        )
+
+        model = _build(project)
+        rows = model.files[0].entities
+
+        assert [(r.name, r.depth) for r in rows] == [
+            ("Outer", 0),
+            ("Outer.Inner", 1),
+            ("Outer.Inner.bad_method", 2),
+            ("outer", 0),
+            ("outer.inner", 1),
+        ]
+        dist = model.level_distribution()
+        assert sum(dist.values()) == model.score.total_entities == 5
+        assert dist == {"low": 3, "medium": 0, "high": 1, "very_high": 1}
 
     def test_empty_project_has_all_zero_distribution(self, tmp_path):
         model = _build(ProjectAnalysisResult("p", tmp_path, "2026-01-01T00:00:00"))

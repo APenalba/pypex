@@ -22,6 +22,7 @@ from pypex.reporters._console_style import (
     complexity_color,
     metric_label,
     plural,
+    sanitize_terminal_text,
 )
 from pypex.reporters._labels import metric_abbreviation
 from pypex.reporters._quality import (
@@ -68,16 +69,19 @@ def _issue_descriptions(counts: Counter[str]) -> list[str]:
     """Una entrada por métrica con su número de entidades, de más a menos."""
     ordered = sorted(counts.items(), key=lambda item: item[1], reverse=True)
     return [
-        f"{metric_label(name)} alta en {plural(count, 'entidad', 'entidades')}"
+        (
+            f"{metric_label(name)} bajo en {plural(count, 'entidad', 'entidades')}"
+            if name == "maintainability_index"
+            else f"{metric_label(name)} alta en {plural(count, 'entidad', 'entidades')}"
+        )
         for name, count in ordered
     ]
 
 
 def _entities_and_methods(entities: list[EntityAnalysisResult]) -> Iterator[EntityAnalysisResult]:
-    """Cada entidad seguida de sus métodos (como las filas del reporte HTML)."""
+    """Todas las entidades y sus descendientes en preorden (como las filas del HTML)."""
     for entity in entities:
-        yield entity
-        yield from entity.children
+        yield from entity.walk()
 
 
 def _fan_out(metrics: MetricsResult) -> float | None:
@@ -138,8 +142,10 @@ def _display_path(file_result: FileAnalysisResult, root_path: Path | None) -> st
     """Ruta relativa a la raíz del proyecto (fallback: ruta o nombre de módulo)."""
     path = Path(file_result.file_path)
     if root_path is not None and path.is_relative_to(root_path):
-        return path.relative_to(root_path).as_posix()
-    return path.as_posix() if str(path) not in ("", ".") else file_result.module_name
+        raw = path.relative_to(root_path).as_posix()
+    else:
+        raw = path.as_posix() if str(path) not in ("", ".") else file_result.module_name
+    return sanitize_terminal_text(raw)
 
 
 def summary_lines(results: ProjectAnalysisResult, paint: Paint) -> list[str]:
@@ -248,8 +254,8 @@ def _file_lines(
     status_icon, status_color = _file_status(successful, issues)
 
     lines = [
-        f"   {status_icon} {paint(Path(file_path).name, status_color)}",
-        f"      Ruta: {paint(str(file_result.file_path), Colors.GRAY)}",
+        f"   {status_icon} {paint(sanitize_terminal_text(Path(file_path).name), status_color)}",
+        f"      Ruta: {paint(sanitize_terminal_text(file_result.file_path), Colors.GRAY)}",
         f"      Tamaño: {file_result.file_size:,} bytes | Líneas: {file_result.line_count}",
     ]
     if not successful:
@@ -290,7 +296,7 @@ def _entity_lines(entities: list[EntityAnalysisResult], paint: Paint) -> list[st
         suffix = ""
         if complexity is not None:
             suffix = paint(f" (CC: {complexity:.0f})", complexity_color(complexity))
-        lines.append(f"        {entity_icon} {entity.name}{suffix}")
+        lines.append(f"        {entity_icon} {sanitize_terminal_text(entity.name)}{suffix}")
 
     if len(entities) > 3:
         lines.append(f"        ... y {len(entities) - 3} más")
@@ -303,5 +309,8 @@ def _file_error_lines(file_result: FileAnalysisResult) -> list[str]:
         return []
     return [
         "      Errores:",
-        *(f"        {Icons.ERROR} {error.message}" for error in file_result.errors),
+        *(
+            f"        {Icons.ERROR} {sanitize_terminal_text(error.message)}"
+            for error in file_result.errors
+        ),
     ]

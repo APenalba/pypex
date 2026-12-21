@@ -352,6 +352,23 @@ class TestStyles:
     def test_anchor_targets_clear_sticky_header(self):
         assert "scroll-padding-top: calc(var(--topbar-h) + 16px);" in _css()
 
+    def test_quality_unknown_and_nested_depth_rules_exist(self):
+        css = _css()
+
+        assert ".quality-unknown" in css
+        assert ".entity-table .depth-2 th" in css
+        assert ".entity-table .depth-3 th" in css
+
+    def test_navigate_to_manages_focus_after_closing_drawer(self):
+        nav = _js_function("navigateTo")
+        focus_fn = _js_function("focusTarget")
+
+        assert "setDrawer(false, false)" in nav
+        assert "focusTarget(target)" in nav
+        assert nav.index("setDrawer(false, false)") < nav.index("focusTarget(target)")
+        assert "setAttribute('tabindex', '-1')" in focus_fn
+        assert "target.focus({ preventScroll: true })" in focus_fn
+
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node no está instalado")
 def test_scripts_syntax_is_valid():
@@ -462,12 +479,32 @@ try { run("safeHistory('pushState', '#x'); safeHistory('replaceState', '/r.html'
 catch (e) { historyError = String(e); }
 result.historyError = historyError;
 
-// navigateTo con un destino real no debe lanzar aunque history falle
-elements.target = makeElement('target');
+// navigateTo con un destino real no debe lanzar aunque history falle, y gestiona foco y cajón
+const focusLog = [];
+elements.target = makeElement('target', {
+  tagName: 'SECTION',
+  focus(opts) { focusLog.push({ id: 'target', opts, tabindex: this.getAttribute('tabindex'), drawerOpen: document.body.classList.contains('drawer-open') }); },
+});
+elements.main = makeElement('main', {
+  tagName: 'MAIN',
+  attrs: { tabindex: '-1' },
+  focus(opts) { focusLog.push({ id: 'main', opts, tabindex: this.getAttribute('tabindex'), drawerOpen: document.body.classList.contains('drawer-open') }); },
+});
+elements['menu-toggle'] = makeElement('menu-toggle');
+let drawerOpenState = true;
+document.body.classList = {
+  contains: (cls) => cls === 'drawer-open' && drawerOpenState,
+  toggle: (cls, force) => { if (cls === 'drawer-open') drawerOpenState = Boolean(force); },
+};
 let navError = null;
-try { result.navigated = run("navigateTo('#target', false)"); }
+try {
+  result.navigated = run("navigateTo('#target', false)");
+  result.skipLink = run("navigateTo('#main', false)");
+}
 catch (e) { navError = String(e); }
 result.navError = navError;
+result.focusLog = focusLog;
+result.drawerOpenAfterNav = drawerOpenState;
 result.historyCalls = historyCalls.slice();
 
 // ScrollSpy: secciones sin enlace no rompen el observador
@@ -563,6 +600,27 @@ class TestScriptsBehaviourInNode:
 
         assert result["debounceEarly"] == 0
         assert result["debounceCalls"] == 1
+
+    def test_navigate_to_focuses_target_and_closes_drawer(self, tmp_path):
+        result = _run_scripts(tmp_path)
+
+        assert result["navigated"] is True
+        assert result["skipLink"] is True
+        assert result["drawerOpenAfterNav"] is False
+        assert result["focusLog"] == [
+            {
+                "id": "target",
+                "opts": {"preventScroll": True},
+                "tabindex": "-1",
+                "drawerOpen": False,
+            },
+            {
+                "id": "main",
+                "opts": {"preventScroll": True},
+                "tabindex": "-1",
+                "drawerOpen": False,
+            },
+        ]
 
 
 class TestStylesFixes:

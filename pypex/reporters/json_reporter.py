@@ -140,7 +140,7 @@ class JSONReporter:
         # Configuración utilizada
         full_report["analysis_configuration"] = {
             "config": self.config.get_all() if hasattr(self.config, "get_all") else self.config,
-            "thresholds_used": analysis.thresholds_info(),
+            "thresholds_used": analysis.thresholds_info(results),
         }
 
         return full_report
@@ -209,7 +209,8 @@ class JSONReporter:
             self._write_json(summary, output_path)
         return summary
 
-    @staticmethod
-    def generate_metrics_only(analysis_results: ProjectAnalysisResult) -> dict[str, Any]:
-        """Genera un reporte que contiene solo las métricas."""
-        return sections.metrics_only_report(analysis_results)
+    @classmethod
+    def generate_metrics_only(cls, analysis_results: ProjectAnalysisResult) -> dict[str, Any]:
+        """Genera un reporte saneado (sin ``NaN`` ni infinitos) que contiene solo las métricas."""
+        report: dict[str, Any] = cls._sanitize(sections.metrics_only_report(analysis_results))
+        return report

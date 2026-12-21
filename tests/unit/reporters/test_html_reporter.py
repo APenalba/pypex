@@ -21,16 +21,6 @@ from tests.unit.reporters.test_html_renderer import (
 EMOJI_RE = re.compile("[☀-➿\U0001f300-\U0001faff]")
 
 
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    """ConfigService y ThresholdConfig son singletons: restaurarlos entre tests."""
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-
-
 def _use_profile(profile: str) -> None:
     get_config().set("thresholds_profile", profile)
     get_threshold_config().set_active_profile(profile)
@@ -46,10 +36,10 @@ class TestFullRender:
     """El reporte completo se genera en los tres perfiles de umbrales."""
 
     @pytest.mark.parametrize(
-        ("profile", "analysis"),
-        [("strict", "advanced"), ("normal", "basic"), ("permissive", "basic")],
+        ("profile", "multiplier"),
+        [("strict", "×0.7"), ("normal", "×1"), ("permissive", "×1.5")],
     )
-    def test_render_by_profile(self, tmp_path, profile, analysis):
+    def test_render_by_profile(self, tmp_path, profile, multiplier):
         _use_profile(profile)
 
         html = _render(tmp_path)
@@ -63,8 +53,8 @@ class TestFullRender:
         for section in ("summary", "hotspots", "files", "recommendations"):
             assert f'<section class="section" id="{section}"' in html
         assert 'id="view-methodology"' in html
-        expected = "Cada entidad pesa 1" if analysis == "advanced" else "sin ninguna métrica"
-        assert expected in html
+        assert "pesa 1 si alguna métrica alcanza el umbral" in html
+        assert f"umbrales por defecto {multiplier}" in html
 
     def test_accepts_str_and_path(self, tmp_path):
         for output in (str(tmp_path / "a.html"), tmp_path / "b.html"):

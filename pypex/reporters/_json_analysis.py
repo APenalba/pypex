@@ -1,9 +1,11 @@
 """Análisis derivados que alimentan el reporte JSON (errores, dependencias, patrones)."""
 
 import math
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from pypex.core._thresholds import entity_threshold
 from pypex.core.results import (
     AnalysisError,
     EntityAnalysisResult,
@@ -13,8 +15,10 @@ from pypex.core.results import (
 )
 from pypex.reporters._quality import is_finite_number, metric_scalar, threshold_band
 
-# Métodos a partir de los cuales (sin incluirlo) una clase se considera grande
+# Métodos a partir de los cuales (inclusive) una clase se considera grande
 _LARGE_CLASS_METHOD_COUNT = 10
+# Umbral por defecto de SLOC alto para clases (fallback si el registro no responde)
+_DEFAULT_CLASS_HIGH_LOC = 1000.0
 
 # Componentes que representan a cada métrica compuesta
 _SCALAR_KEYS: dict[str, tuple[str, ...]] = {
@@ -85,24 +89,25 @@ def error_analysis(results: ProjectAnalysisResult) -> dict[str, Any]:
 
 
 def _complexities(file_result: FileAnalysisResult) -> list[float]:
-    """Complejidades ciclomáticas de las entidades y métodos de un archivo.
+    """Complejidades ciclomáticas de todas las entidades de un archivo (a cualquier profundidad).
 
     Incluye los ceros (``value is not None``) y descarta NaN, infinitos y booleanos.
     """
-    items = (item for entity in file_result.entities for item in (entity, *entity.children))
-    values = (item.metrics.get_metric_value("cyclomatic_complexity") for item in items)
+    values = (
+        item.metrics.get_metric_value("cyclomatic_complexity")
+        for item in file_result.iter_entities()
+    )
     return [value for value in values if value is not None and is_finite_number(value)]
 
 
 def extended_file_metrics(file_result: FileAnalysisResult) -> dict[str, Any]:
-    """Métricas extendidas de un archivo."""
+    """Métricas extendidas de un archivo (recorriendo entidades anidadas)."""
+    all_entities = list(file_result.iter_entities())
     metrics: dict[str, Any] = {
-        "entity_count": len(file_result.entities),
-        "function_count": len([e for e in file_result.entities if e.entity_type == "function"]),
-        "class_count": len([e for e in file_result.entities if e.entity_type == "class"]),
-        "method_count": sum(
-            len(e.children) for e in file_result.entities if e.entity_type == "class"
-        ),
+        "entity_count": len(all_entities),
+        "function_count": sum(1 for e in all_entities if e.entity_type == "function"),
+        "class_count": sum(1 for e in all_entities if e.entity_type == "class"),
+        "method_count": sum(1 for e in all_entities if e.entity_type == "method"),
     }
 
     complexities = _complexities(file_result)
@@ -204,8 +209,18 @@ def dependency_analysis(results: ProjectAnalysisResult) -> dict[str, Any]:
     }
 
 
+def _iter_qualified_entities(
+    entities: list[EntityAnalysisResult], prefix: str = ""
+) -> Iterator[tuple[EntityAnalysisResult, str]]:
+    """Recorre ``entities`` en preorden con nombre cualificado (``Outer.Inner.metodo``)."""
+    for entity in entities:
+        name = f"{prefix}.{entity.name}" if prefix else entity.name
+        yield entity, name
+        yield from _iter_qualified_entities(entity.children, name)
+
+
 def pattern_analysis(results: ProjectAnalysisResult) -> dict[str, Any]:
-    """Análisis de patrones en el código."""
+    """Análisis de patrones en el código (recorriendo entidades anidadas)."""
     patterns: dict[str, list[dict[str, Any]]] = {
         "large_classes": [],
         "long_methods": [],
@@ -216,8 +231,12 @@ def pattern_analysis(results: ProjectAnalysisResult) -> dict[str, Any]:
     thresholds = get_threshold_config()
     long_threshold = thresholds.get_thresholds("lines_of_code")["medium"]
     god_limits = {
-        metric: thresholds.get_thresholds(metric)["high"]
-        for metric in ("lcom4", "cyclomatic_complexity", "lines_of_code", "advanced_coupling")
+        "lcom4": thresholds.get_thresholds("lcom4")["high"],
+        "cyclomatic_complexity": thresholds.get_thresholds("cyclomatic_complexity")["high"],
+        "lines_of_code": entity_threshold(
+            "lines_of_code", "class", "high", _DEFAULT_CLASS_HIGH_LOC
+        ),
+        "advanced_coupling": thresholds.get_thresholds("advanced_coupling")["high"],
     }
 
     for file_result in results.files.values():
@@ -225,30 +244,36 @@ def pattern_analysis(results: ProjectAnalysisResult) -> dict[str, Any]:
             continue
 
         file_path = str(file_result.file_path)
-        for entity in file_result.entities:
+        for entity, qualified_name in _iter_qualified_entities(file_result.entities):
             if entity.entity_type == "class":
-                _collect_class_patterns(entity, file_path, god_limits, patterns)
-            patterns["long_methods"].extend(_long_methods(entity, file_path, long_threshold))
+                _collect_class_patterns(entity, qualified_name, file_path, god_limits, patterns)
+            elif entity.entity_type in ("function", "method"):
+                loc = scalar_of("lines_of_code", entity.metrics.metrics.get("lines_of_code"))
+                if loc is not None and loc >= long_threshold:
+                    patterns["long_methods"].append(
+                        {"name": qualified_name, "file": file_path, "lines_of_code": loc}
+                    )
 
     return patterns
 
 
 def _collect_class_patterns(
     entity: EntityAnalysisResult,
+    qualified_name: str,
     file_path: str,
     god_limits: dict[str, float],
     patterns: dict[str, list[dict[str, Any]]],
 ) -> None:
     """Añade la clase a ``large_classes`` y ``god_classes`` si corresponde."""
-    method_count = len(entity.children)
-    is_large = method_count > _LARGE_CLASS_METHOD_COUNT
+    method_count = sum(1 for child in entity.children if child.entity_type == "method")
+    is_large = method_count >= _LARGE_CLASS_METHOD_COUNT
     if is_large:
         patterns["large_classes"].append(
-            {"name": entity.name, "file": file_path, "method_count": method_count}
+            {"name": qualified_name, "file": file_path, "method_count": method_count}
         )
 
     lcom = scalar_of("lcom4", entity.metrics.metrics.get("lcom4"))
-    if lcom is None or lcom <= god_limits["lcom4"]:
+    if lcom is None or lcom < god_limits["lcom4"]:
         return
 
     size = _class_size_metrics(entity)
@@ -258,10 +283,10 @@ def _collect_class_patterns(
         "lines_of_code": god_limits["lines_of_code"],
         "cbo": god_limits["advanced_coupling"],
     }
-    if is_large or any(size[key] > limit for key, limit in limits.items()):
+    if is_large or any(size[key] >= limit for key, limit in limits.items()):
         patterns["god_classes"].append(
             {
-                "name": entity.name,
+                "name": qualified_name,
                 "file": file_path,
                 "lcom4": lcom,
                 "cyclomatic_complexity": size["cyclomatic_complexity"],
@@ -286,32 +311,23 @@ def _class_size_metrics(entity: EntityAnalysisResult) -> dict[str, Any]:
     }
 
 
-def _long_methods(
-    entity: EntityAnalysisResult, file_path: str, threshold: float
-) -> list[dict[str, Any]]:
-    """La función, o los métodos de la clase, que superan el umbral de líneas."""
-    candidates = [(f"{entity.name}.{child.name}", child) for child in entity.children]
-    if entity.entity_type in ["function", "method"]:
-        candidates.insert(0, (entity.name, entity))
-
-    long_methods = []
-    for name, candidate in candidates:
-        loc = scalar_of("lines_of_code", candidate.metrics.metrics.get("lines_of_code"))
-        if loc is not None and loc > threshold:
-            long_methods.append({"name": name, "file": file_path, "lines_of_code": loc})
-    return long_methods
-
-
-def thresholds_info() -> dict[str, Any]:
-    """Información sobre los umbrales utilizados."""
+def thresholds_info(results: ProjectAnalysisResult | None = None) -> dict[str, Any]:
+    """Información sobre los umbrales utilizados (registradas y opcionales presentes)."""
     try:
+        from pypex.core._thresholds import extra_metrics_in_results
         from pypex.metrics.registry import get_registry
         from pypex.metrics.thresholds import get_threshold_config
 
         threshold_config = get_threshold_config()
 
+        available = list(get_registry().get_available_metrics())
+        metric_names = (
+            available + extra_metrics_in_results(results, set(available))
+            if results is not None
+            else available
+        )
         info: dict[str, Any] = {"active_profile": threshold_config.active_profile}
-        for metric_name in get_registry().get_available_metrics():
+        for metric_name in metric_names:
             try:
                 info[metric_name] = threshold_config.get_thresholds(metric_name)
             except Exception:

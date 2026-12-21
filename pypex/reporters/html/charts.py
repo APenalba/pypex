@@ -172,6 +172,8 @@ def _ratio(severity: float) -> str:
     """Severidad como múltiplo del umbral alto (``1.4× umbral alto``)."""
     if not is_finite_number(severity):
         return "severidad N/D"
+    if 0 < severity < 0.05:
+        return "<0.1× umbral alto"
     return f"{severity:.1f}× umbral alto"
 
 

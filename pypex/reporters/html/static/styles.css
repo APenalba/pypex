@@ -218,7 +218,7 @@ input { caret-color: var(--accent); }
 .quality-fair, .lvl-high, .status-issues { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
 .quality-poor { color: var(--orange-text); background: var(--orange-bg); border-color: var(--orange-border); }
 .quality-critical, .lvl-very-high, .status-failed { color: var(--danger-text); background: var(--danger-bg); border-color: var(--danger-border); }
-.lvl-medium { color: var(--neutral-text); background: var(--neutral-bg); border-color: var(--neutral-border); }
+.quality-unknown, .lvl-medium { color: var(--neutral-text); background: var(--neutral-bg); border-color: var(--neutral-border); }
 
 /* --- Cabecera ------------------------------------------------------------------------- */
 
@@ -451,6 +451,8 @@ th[aria-sort="ascending"], th[aria-sort="descending"] { color: var(--text); }
 /* La cabecera de la primera columna se fija igual que sus celdas y queda por encima */
 .entity-table thead th:first-child { position: sticky; left: 0; z-index: 2; background: var(--bg-subtle); }
 .entity-table .depth-1 th { padding-left: 28px; font-weight: 400; }
+.entity-table .depth-2 th { padding-left: 44px; font-weight: 400; }
+.entity-table .depth-3 th { padding-left: 60px; font-weight: 400; }
 .data-table .alerts-cell { min-width: 24ch; color: var(--text-2); font-size: 12px; white-space: normal; }
 .cell-high { color: var(--warn-text); background: var(--warn-bg); font-weight: 600; }
 .cell-very-high { color: var(--danger-text); background: var(--danger-bg); font-weight: 600; }

@@ -17,9 +17,9 @@ from pypex.core.results import (
     ProjectAnalysisResult,
 )
 from pypex.core.results_processor import METRIC_LABELS, ResultsProcessor
-from pypex.metrics.base import BaseMetric
+from pypex.metrics.base import BaseMetric, MetricNotFoundError
+from pypex.metrics.design.maintainability_index import MaintainabilityIndexMetric
 from pypex.metrics.registry import get_registry
-from pypex.metrics.thresholds import get_threshold_config
 from pypex.reporters import _console_sections as console_sections
 from pypex.reporters._console_style import metric_label as console_label
 from pypex.reporters._labels import (
@@ -43,16 +43,6 @@ from pypex.reporters.html.metrics_documentation import (
 )
 from pypex.reporters.html.view_model import ENTITY_COLUMNS, ReportModelBuilder
 from pypex.reporters.json_reporter import JSONReporter
-from pypex.services.config_service import get_config
-
-
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
 
 
 def _entity(name, entity_type="function", line=1, children=(), **metrics):
@@ -207,7 +197,11 @@ class TestSharedMetricLabels:
 
         assert console_label(metric_name) == name
         assert html_label(metric_name) == name
-        metric = get_registry().get_metric(metric_name)
+        try:
+            metric = get_registry().get_metric(metric_name)
+        except MetricNotFoundError:
+            assert metric_name == MaintainabilityIndexMetric.NAME
+            metric = MaintainabilityIndexMetric()
         assert MetricsDocumentationGenerator()._get_metric_display_name(metric) == name
         assert metric_labels([metric_name]) == {metric_name: name}
 

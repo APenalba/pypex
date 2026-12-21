@@ -456,7 +456,7 @@ class TestJSONReporterBehavior:
                 {
                     "lcom4": 6.0,
                     "cyclomatic_complexity": {"average": 12.0, "max": 25.0},
-                    "lines_of_code": {"total_loc": 260.0, "total_sloc": 200.0},
+                    "lines_of_code": {"total_loc": 1300.0, "total_sloc": 1200.0},
                 },
             ),
         )
@@ -464,7 +464,7 @@ class TestJSONReporterBehavior:
             file_path=Path("pkg/god.py"),
             module_name="pkg.god",
             file_size=200,
-            line_count=260,
+            line_count=1300,
             entities=[god_class],
         )
         project = ProjectAnalysisResult(
@@ -480,8 +480,103 @@ class TestJSONReporterBehavior:
                 "file": "pkg/god.py",
                 "lcom4": 6.0,
                 "cyclomatic_complexity": 25.0,
-                "lines_of_code": 200.0,
+                "lines_of_code": 1200.0,
                 "method_count": 0,
                 "cbo": 0,
             }
         ]
+
+    def test_pattern_analysis_ignores_nested_classes_in_long_methods_and_uses_class_loc_threshold(
+        self,
+    ):
+        reporter = JSONReporter()
+        deep_long_method = EntityAnalysisResult(
+            name="bad_method",
+            entity_type="method",
+            metrics=MetricsResult("bad_method", "method", {"lines_of_code": 75}),  # exact >= 75
+        )
+        inner_class = EntityAnalysisResult(
+            name="Inner",
+            entity_type="class",
+            metrics=MetricsResult(
+                "Inner",
+                "class",
+                {"lines_of_code": 250, "lcom4": 5, "cyclomatic_complexity": 10},
+            ),
+            children=[deep_long_method],
+        )
+        outer_class = EntityAnalysisResult(
+            name="Outer",
+            entity_type="class",
+            metrics=MetricsResult(
+                "Outer",
+                "class",
+                {"lines_of_code": 1000, "lcom4": 5},  # exact >= class high LOC (1000) & lcom4 (5)
+            ),
+            children=[inner_class],
+        )
+        nested_fn = EntityAnalysisResult(
+            name="inner",
+            entity_type="function",
+            metrics=MetricsResult("inner", "function", {"lines_of_code": 80}),
+        )
+        outer_fn = EntityAnalysisResult(
+            name="outer",
+            entity_type="function",
+            metrics=MetricsResult("outer", "function", {"lines_of_code": 10}),
+            children=[nested_fn],
+        )
+        file_res = FileAnalysisResult(
+            file_path=Path("pkg/nested.py"),
+            module_name="pkg.nested",
+            file_size=500,
+            line_count=1100,
+            entities=[outer_class, outer_fn],
+        )
+        project = ProjectAnalysisResult(
+            project_name="pkg",
+            root_path=Path("pkg"),
+            analysis_timestamp="2026-01-01T00:00:00",
+            files={"pkg/nested.py": file_res},
+        )
+
+        patterns = reporter._generate_pattern_analysis(project)
+
+        # Nested class Inner (LOC 250) must NOT appear in long_methods or god_classes (< 1000)
+        long_names = [item["name"] for item in patterns["long_methods"]]
+        assert long_names == ["Outer.Inner.bad_method", "outer.inner"]
+        assert [item["name"] for item in patterns["god_classes"]] == ["Outer"]
+
+    def test_generate_metrics_only_sanitizes_non_finite_values(self):
+        entity = EntityAnalysisResult(
+            name="weird",
+            entity_type="function",
+            metrics=MetricsResult(
+                "weird",
+                "function",
+                {"cyclomatic_complexity": float("nan"), "lines_of_code": float("inf")},
+            ),
+        )
+        file_res = FileAnalysisResult(
+            file_path=Path("pkg/w.py"),
+            module_name="pkg.w",
+            file_size=10,
+            line_count=5,
+            module_metrics=MetricsResult(
+                "pkg.w", "module", {"halstead": {"volume": float("-inf")}}
+            ),
+            entities=[entity],
+        )
+        project = ProjectAnalysisResult(
+            project_name="pkg",
+            root_path=Path("pkg"),
+            analysis_timestamp="2026-01-01T00:00:00",
+            files={"pkg/w.py": file_res},
+        )
+
+        report = JSONReporter.generate_metrics_only(project)
+
+        serialized = json.dumps(report, allow_nan=False)
+        assert "NaN" not in serialized and "Infinity" not in serialized
+        metrics = report["file_metrics"]["pkg/w.py"]["entities"][0]["metrics"]["metrics"]
+        assert metrics == {"cyclomatic_complexity": None, "lines_of_code": None}

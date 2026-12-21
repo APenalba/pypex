@@ -248,6 +248,20 @@ class TestDetails:
 
         assert "Archivos con problemas" not in _markdown(project)
 
+    def test_recursive_depth2_entities_flagged_in_problem_files(self):
+        bad_method = _entity("bad_method", "method", {"cyclomatic_complexity": 55}, line=6)
+        inner_cls = _entity("Inner", "class", {}, line=3, children=[bad_method])
+        outer_cls = _entity("Outer", "class", {}, line=1, children=[inner_cls])
+        inner_fn = _entity("inner", "function", {"cyclomatic_complexity": 25}, line=15)
+        outer_fn = _entity(
+            "outer", "function", {"cyclomatic_complexity": 2}, line=10, children=[inner_fn]
+        )
+        md = _markdown(_project(_file("pkg/nested.py", outer_cls, outer_fn)))
+
+        assert "📁 Archivos con problemas (1)" in md
+        assert "`pkg/nested.py`" in md
+        assert "Complejidad ciclomática alta en 2 entidades" in md
+
     def test_recommendations_section(self, project):
         md = _markdown(project)
 
@@ -314,6 +328,13 @@ class TestEscaping:
 
     def test_markdown_code_outside_tables_keeps_pipes(self):
         assert markdown_code("a|b", in_table=False) == "`a|b`"
+
+    def test_control_characters_are_escaped_in_markdown(self):
+        escaped = escape_markdown("ctl\x01\x1b[31m.py")
+        coded = markdown_code("ctl\x01\x1b[31m.py")
+        assert "\x01" not in escaped and "\x1b" not in escaped
+        assert "\x01" not in coded and "\x1b" not in coded
+        assert "\\x1b" in coded
 
 
 class TestOutput:

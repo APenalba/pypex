@@ -27,7 +27,11 @@ from pypex.reporters._console_style import (
     quality_color,
     should_use_colors,
 )
-from pypex.reporters._quality import extract_overall_score, resolve_quality_reports
+from pypex.reporters._quality import (
+    extract_overall_score,
+    format_score,
+    resolve_quality_reports,
+)
 
 __all__ = ["Colors", "ConsoleReporter", "Icons", "detect_terminal_width"]
 
@@ -180,7 +184,12 @@ class ConsoleReporter:
         if options.show_files:
             self._emit(files.summary_lines(results, self.colorize))
 
-        self._print_recommendations(reports, sections.SUMMARY_RECOMMENDATIONS)
+        self._print_recommendations(
+            reports,
+            sections.SUMMARY_RECOMMENDATIONS,
+            has_failures=results.successful_files == 0
+            and (results.failed_files > 0 or bool(results.global_errors)),
+        )
         self._emit(sections.performance_lines(self.processor, results, self.colorize))
         self._print_footer()
 
@@ -195,7 +204,11 @@ class ConsoleReporter:
         if options.show_files:
             self._print_file_details(results, options)
 
-        self._print_recommendations(reports)
+        self._print_recommendations(
+            reports,
+            has_failures=results.successful_files == 0
+            and (results.failed_files > 0 or bool(results.global_errors)),
+        )
         self._emit(sections.performance_lines(self.processor, results, self.colorize))
         self._print_footer()
 
@@ -210,7 +223,11 @@ class ConsoleReporter:
         if options.show_files:
             self._print_file_details(results, options, debug=True)
 
-        self._print_recommendations(reports)
+        self._print_recommendations(
+            reports,
+            has_failures=results.successful_files == 0
+            and (results.failed_files > 0 or bool(results.global_errors)),
+        )
         self._emit(
             sections.performance_lines(self.processor, results, self.colorize, detailed=True)
         )
@@ -276,9 +293,13 @@ class ConsoleReporter:
         self,
         reports: QualityReports,
         style: sections.RecommendationStyle = sections.FULL_RECOMMENDATIONS,
+        *,
+        has_failures: bool = False,
     ) -> None:
         """Imprime las recomendaciones."""
-        self._emit(sections.recommendation_lines(reports, style, self.colorize))
+        self._emit(
+            sections.recommendation_lines(reports, style, self.colorize, has_failures=has_failures)
+        )
 
     def _print_footer(self) -> None:
         """Imprime el pie del reporte."""
@@ -328,7 +349,7 @@ class ConsoleReporter:
 
         return (
             f"{results.project_name}: {stats['successful_files']}/{stats['total_files']} archivos, "
-            f"{stats['total_lines_of_code']} LOC, Calidad: {score:.1f}/100"
+            f"{stats['total_lines_of_code']} LOC, Calidad: {format_score(score)}/100"
         )
 
     def print_separator(self, char: str = "─", color: str = Colors.GRAY) -> None:

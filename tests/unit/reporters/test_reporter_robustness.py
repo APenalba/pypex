@@ -19,7 +19,6 @@ from pypex.core.results import (
     ProjectAnalysisResult,
 )
 from pypex.core.results_processor import ResultsProcessor
-from pypex.metrics.thresholds import get_threshold_config
 from pypex.reporters import _json_analysis as analysis
 from pypex.reporters import _quality as quality
 from pypex.reporters._console_files import (
@@ -37,21 +36,11 @@ from pypex.reporters.console_reporter import ConsoleReporter, Icons
 from pypex.reporters.html import HTMLFormatter, HTMLReporter, ReportModelBuilder
 from pypex.reporters.html.html_formatter import QUALITY_LABELS
 from pypex.reporters.json_reporter import JSONReporter
-from pypex.services.config_service import get_config
 
 NAN = float("nan")
 INF = float("inf")
 NON_FINITE = [NAN, INF, -INF]
 NOT_NUMBERS = [*NON_FINITE, True, False, None, "7", [1]]
-
-
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
 
 
 def _plain(text: str, color: str) -> str:

@@ -4,24 +4,14 @@ import re
 
 import pytest
 
-from pypex.metrics import get_registry
+from pypex.metrics import MetricNotFoundError, get_registry
+from pypex.metrics.design.maintainability_index import MaintainabilityIndexMetric
 from pypex.metrics.thresholds import get_threshold_config
 from pypex.parser.ast_parser import ASTParser
 from pypex.parser.astroid_visitor import AstroidNodeVisitor
 from pypex.reporters.html import MetricsDocumentationGenerator
 from pypex.reporters.html.metrics_documentation import _format_threshold, _inline
-from pypex.services.config_service import get_config
 from tests.unit.reporters.test_html_renderer import SCRIPT_PAYLOAD, assert_no_raw_payload
-
-
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    """ConfigService y ThresholdConfig son singletons: restaurarlos entre tests."""
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
 
 
 @pytest.fixture
@@ -30,7 +20,12 @@ def generator():
 
 
 def _metric(name: str):
-    return get_registry().get_metric(name)
+    try:
+        return get_registry().get_metric(name)
+    except MetricNotFoundError:
+        if name == MaintainabilityIndexMetric.NAME:
+            return MaintainabilityIndexMetric()
+        raise
 
 
 def _ranges(html: str) -> list[str]:
@@ -54,6 +49,23 @@ class TestCoverage:
         complexity = [metric.name for metric in categories["Complejidad"]]
         assert design == ["design_complexity", "inheritance_depth"]
         assert "design_complexity" not in complexity
+
+    def test_cbo_and_class_metrics_docs_are_accurate(self, generator):
+        html = generator.generate_metrics_documentation()
+
+        assert "la base no cuenta en CBO" not in html
+        assert "BaseService cuenta en CBO" in html
+        assert "profundidad de herencia" in html
+
+    def test_maintainability_index_documentation_and_category(self, generator):
+        from pypex.reporters.html.metrics_documentation import _category_of
+
+        metric = MaintainabilityIndexMetric()
+        assert _category_of(metric.name) == "Diseño"
+        html = generator._generate_metric_documentation(metric)
+        assert "Índice de mantenibilidad" in html
+        assert "<h4>Ejemplos</h4>" in html
+        assert "&lt; 50" in html and "≥ 80" in html
 
     def test_size_category_contains_abc_metric(self, generator):
         categories = generator._organize_metrics_by_category()

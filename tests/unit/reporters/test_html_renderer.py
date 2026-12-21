@@ -127,16 +127,6 @@ def xss_project(root: Path) -> ProjectAnalysisResult:
 EMOJI_RE = re.compile("[\u2600-\u27bf\U0001f300-\U0001faff]")
 
 
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    """ConfigService y ThresholdConfig son singletons: restaurarlos entre tests."""
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-
-
 def build_model(results: ProjectAnalysisResult) -> ReportModel:
     processor = ResultsProcessor()
     quality, advanced = resolve_quality_reports(processor, results)
@@ -272,7 +262,21 @@ class TestSummary:
 
         assert html.startswith('<details class="disclosure" id="score-details">')
         assert "Cómo se calcula la puntuación" in html
-        assert "sin ninguna métrica en nivel alto" in html
+        assert "pesa 1 si alguna métrica alcanza el umbral" in html
+        assert "proporción de archivos analizados con éxito" in html
+        assert "profundidad de herencia" in html
+
+    def test_non_finite_time_and_multiplier_render_cleanly(self, renderer):
+        model = build_model(_project_with_entities())
+        model.analysis_time_ms = float("nan")
+        model.score.multiplier = float("inf")
+
+        stats_html = renderer.render_stats(model)
+        note_html = renderer.render_score_note(model)
+
+        assert "nan" not in stats_html.lower() and "inf" not in stats_html.lower()
+        assert "nan" not in note_html.lower() and "inf" not in note_html.lower()
+        assert '<span class="stat-value">N/D</span>' in stats_html
 
     def test_score_note_describes_weighted_score_in_strict(self, renderer):
         get_config().set("thresholds_profile", "strict")
@@ -282,7 +286,7 @@ class TestSummary:
         html = renderer.render_score_note(model)
 
         assert model.score.analysis == "advanced"
-        assert "Cada entidad pesa 1" in html
+        assert "pesa 1 si alguna métrica alcanza el umbral" in html
         assert "×0.7" in html
 
 
@@ -460,3 +464,30 @@ class TestUXControls:
         # El nombre accesible incluye el texto visible (WCAG 2.5.3)
         assert 'aria-label="Expandir todo: ' in html
         assert 'aria-label="Contraer todo: ' in html
+
+    def test_all_failed_recommendations_do_not_claim_clean_project(self, renderer, tmp_path):
+        broken = ProjectAnalysisResult("p", tmp_path, "2026-01-01T00:00:00")
+        fr = FileAnalysisResult(
+            file_path=tmp_path / "bad.py",
+            module_name="bad",
+            file_size=10,
+            line_count=1,
+            errors=[
+                AnalysisError(
+                    "syntax", ErrorSeverity.ERROR, "ast_parser", str(tmp_path / "bad.py"), 1
+                )
+            ],
+        )
+        broken.files[str(fr.file_path)] = fr
+        broken.total_files = 1
+        broken.failed_files = 1
+        html = renderer.render_recommendations(build_model(broken))
+        assert "Ninguna métrica supera" not in html
+        assert "errores de análisis" in html
+
+    def test_hotspot_ratio_below_0_05_shows_less_than_0_1(self):
+        from pypex.reporters.html.charts import _ratio
+
+        assert _ratio(0.02) == "<0.1× umbral alto"
+        assert _ratio(0.0) == "0.0× umbral alto"
+        assert _ratio(1.25) == "1.2× umbral alto"

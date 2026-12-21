@@ -198,6 +198,8 @@ class TestColorsAndStreams:
             def isatty(self):
                 return True
 
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.delenv("FORCE_COLOR", raising=False)
         for key, value in (
             ("TERM", term),
             ("WT_SESSION", wt_session),
@@ -533,7 +535,7 @@ class TestNormalMode:
             (
                 None,
                 {"overall_score": 60, "metrics_analysis": {"cc": {"high_complexity_entities": 2}}},
-                "Cc: 2 en nivel alto, 0 en nivel medio",
+                "Cc: 2 en nivel muy alto",
             ),
             (
                 {"overall_quality_score": 75, "problematic_entities": {"cc": 2}},
@@ -927,6 +929,104 @@ class TestErrorsAndUtilities:
             == "demo: 2/2 archivos, 50 LOC, Calidad: 100.0/100"
         )
 
+    def test_quick_summary_handles_non_finite_score(self, monkeypatch):
+        reporter = ConsoleReporter(output_stream=io.StringIO(), use_colors=False)
+        monkeypatch.setattr(
+            reporter.processor,
+            "generate_quality_report",
+            lambda r: {"overall_quality_score": float("nan")},
+        )
+        summary = reporter.quick_summary(_project(_good()))
+        assert summary.endswith("Calidad: N/D/100")
+        assert "nan" not in summary.lower()
+
+    def test_breakdown_deduplicates_normal_profile_and_uses_accurate_labels(self, monkeypatch):
+        reporter = ConsoleReporter(output_stream=io.StringIO(), use_colors=False)
+        monkeypatch.setattr(
+            reporter.processor,
+            "generate_quality_report",
+            lambda r: {
+                "overall_quality_score": 70.0,
+                "problematic_entities": {"cyclomatic_complexity": 3},
+            },
+        )
+        monkeypatch.setattr(
+            reporter.processor,
+            "generate_detailed_quality_report",
+            lambda r: {
+                "overall_score": 80.0,
+                "metrics_analysis": {
+                    "cyclomatic_complexity": {
+                        "high_complexity_entities": 1,
+                        "medium_complexity_entities": 3,
+                    },
+                    "nesting_depth": {
+                        "very_high_entities": 0,
+                        "high_only_entities": 2,
+                    },
+                    "lcom4": {
+                        "high_complexity_entities": 2,
+                        "medium_complexity_entities": 2,
+                    },
+                },
+            },
+        )
+        reporter._print_quality_assessment(_project(_good()), detailed=True)
+        out = reporter.output.getvalue()
+        assert "Puntuación crítica: 80.0/100" in out
+        assert "Complejidad ciclomática: 1 en nivel muy alto, 2 en nivel alto" in out
+        assert "Profundidad de anidamiento: 2 en nivel alto" in out
+        assert "Cohesión (LCOM4): 2 en nivel muy alto" in out
+        assert "0 en nivel" not in out
+        assert "entidades problemáticas" not in out
+        assert out.count("Complejidad ciclomática:") == 1
+
+    def test_breakdown_omits_redundant_critical_score_when_equal(self, monkeypatch):
+        reporter = ConsoleReporter(output_stream=io.StringIO(), use_colors=False)
+        monkeypatch.setattr(
+            reporter.processor,
+            "generate_quality_report",
+            lambda r: {"overall_quality_score": 80.0, "problematic_entities": {}},
+        )
+        monkeypatch.setattr(
+            reporter.processor,
+            "generate_detailed_quality_report",
+            lambda r: {"overall_score": 80.0, "metrics_analysis": {}},
+        )
+        reporter._print_quality_assessment(_project(_good()), detailed=True)
+        assert "Puntuación crítica" not in reporter.output.getvalue()
+
+    def test_recursive_depth2_entities_in_file_issues_and_complexity_summary(self):
+        bad_method = _entity("bad_method", "method", cc=35, line=5)
+        inner_cls = _entity("Inner", "class", line=3, children=[bad_method])
+        outer_cls = _entity("Outer", "class", line=1, children=[inner_cls])
+        inner_fn = _entity("inner", "function", cc=25, line=12)
+        outer_fn = _entity("outer", "function", cc=3, line=10, children=[inner_fn])
+        file_result = _file("pkg/nested.py", entities=[outer_cls, outer_fn])
+        reporter = ConsoleReporter(output_stream=io.StringIO(), use_colors=False)
+
+        assert reporter._analyze_file_issues(file_result) == [
+            "Complejidad ciclomática alta en 2 entidades"
+        ]
+        assert "CC máx.: 35" in reporter._get_file_complexity_summary(file_result)
+
+    def test_quiet_line_icon_reflects_critical_quality_score(self):
+        from pypex.reporters._console_sections import quiet_line
+
+        line = quiet_line(_project(_good()), 0.0, lambda text, _color: text)
+        assert line.startswith("❌")
+        assert not line.startswith("✅")
+
+    def test_overview_omits_uncomputed_cc_and_cognitive_totals(self):
+        fn = _entity("f", "function")
+        fn.metrics = MetricsResult("f", "function", {"lines_of_code": 5.0})
+        proj = _project(_file("pkg/only_loc.py", entities=[fn]))
+        buf = io.StringIO()
+        ConsoleReporter(output_stream=buf, use_colors=False).generate_report(
+            proj, verbosity="normal", show_files=False
+        )
+        assert "Complejidad total:" not in buf.getvalue()
+
 
 class TestWidth:
     def test_default_width_is_80(self):
@@ -997,3 +1097,17 @@ def test_generate_report_computes_quality_once(monkeypatch):
         calls.update(basic=0, advanced=0)
         reporter.generate_report(project, verbosity=verbosity)
         assert calls == {"basic": 1, "advanced": 1}, verbosity
+
+
+def test_all_failed_project_does_not_print_excellent_praise():
+    output = _render(_project(_broken()), verbosity="normal", colors=False)
+    assert "¡Excelente!" not in output
+    assert "errores de análisis" in output
+
+
+def test_console_sanitizes_control_characters_in_filenames():
+    tricky = _file("pkg/ctl\x01\x1b[31m.py", entities=[_entity("f", cc=2)])
+    output = _render(_project(tricky), verbosity="verbose", colors=False)
+    assert "\x1b" not in output
+    assert "\x01" not in output
+    assert "\\x1b" in output

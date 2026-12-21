@@ -140,12 +140,21 @@ function revealTarget(hash) {
   return target;
 }
 
+function focusTarget(target) {
+  if (!target || typeof target.focus !== 'function') return;
+  if (!target.hasAttribute('tabindex') && !/^(A|BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY)$/.test(target.tagName || '')) {
+    target.setAttribute('tabindex', '-1');
+  }
+  target.focus({ preventScroll: true });
+}
+
 function navigateTo(hash, smooth) {
   const target = revealTarget(hash);
   if (!target) return false;
   if (location.hash !== hash) safeHistory('pushState', hash);
   setDrawer(false, false);
   target.scrollIntoView({ behavior: smooth && !REDUCED_MOTION.matches ? 'smooth' : 'auto', block: 'start' });
+  focusTarget(target);
   return true;
 }
 
@@ -198,8 +207,13 @@ function initLinks() {
   });
   window.addEventListener('popstate', () => {
     const target = revealTarget(location.hash);
-    if (target) target.scrollIntoView({ block: 'start' });
-    else setView('analysis');
+    if (target) {
+      setDrawer(false, false);
+      target.scrollIntoView({ block: 'start' });
+      focusTarget(target);
+    } else {
+      setView('analysis');
+    }
   });
 }
 

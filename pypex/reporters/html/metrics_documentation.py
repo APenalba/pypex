@@ -47,7 +47,7 @@ _DOC_SECTIONS: tuple[tuple[tuple[str, ...], str | None], ...] = (
 # Categorías en orden de lectura, con las palabras que las identifican en el nombre
 CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Antes que Complejidad: design_complexity contiene "complexity"
-    ("Diseño", ("design", "inheritance")),
+    ("Diseño", ("design", "inheritance", "maintainability")),
     (
         "Complejidad",
         (
@@ -92,8 +92,8 @@ CATEGORY_DESCRIPTIONS = {
         "mantenimiento y las pruebas; uno bajo mejora la modularidad."
     ),
     "Diseño": (
-        "Analizan la estructura de decisiones que determina el número mínimo de pruebas "
-        "y la profundidad de las jerarquías de herencia."
+        "Analizan la estructura de decisiones que determina el número mínimo de pruebas, "
+        "la profundidad de las jerarquías de herencia y el índice de mantenibilidad."
     ),
     "Tamaño": (
         "Miden la magnitud del código en líneas, parámetros y vector ABC (asignaciones, "
@@ -490,8 +490,8 @@ METRIC_EXAMPLES: dict[str, dict[str, dict[str, Any]]] = {
         if item.price > 10:
             total += item.price
     return round(total, 2)""",
-            "score": "A=2, B=1, C=3, |ABC|=3.74",
-            "explanation": "= y += (A=2), round (B=1), for + if + > (C=3): √(4 + 1 + 9) = 3.74",
+            "score": "A=3, B=1, C=2, |ABC|=3.74",
+            "explanation": "= , for item y += (A=3), round (B=1), for + > (C=2): √(9 + 1 + 4) = 3.74",
         },
     },
     "parameter_count": {
@@ -618,9 +618,44 @@ METRIC_EXAMPLES: dict[str, dict[str, dict[str, Any]]] = {
         repo = OrderRepository()
         repo.save(order)
         Mailer().send(order.email)""",
-            "score": "CBO=2, RFC=5",
-            "explanation": "Depende de otras clases del proyecto (la base no cuenta en CBO) "
-            "y su respuesta incluye los métodos que llama",
+            "score": "CBO=2, RFC=6",
+            "explanation": "Depende de la clase base (BaseService cuenta en CBO) y de otras "
+            "clases externas, y su respuesta incluye place más las 5 llamadas externas",
+        },
+    },
+    "maintainability_index": {
+        "simple": {
+            "components": (
+                ("maintainability_index", "MI"),
+                ("maintainability_risk", "Riesgo"),
+            ),
+            "code": """def add(a, b):
+    return a + b""",
+            "score": "MI=86.98, Riesgo=13.02",
+            "explanation": "Función corta y sin ramificaciones: mantenibilidad muy alta (riesgo bajo)",
+        },
+        "complex": {
+            "components": (
+                ("maintainability_index", "MI"),
+                ("maintainability_risk", "Riesgo"),
+            ),
+            "code": """def process_orders(orders, tax_rate, discount):
+    total = 0.0
+    for order in orders:
+        if order.active and order.items:
+            subtotal = 0.0
+            for item in order.items:
+                if item.price > 0 and item.qty > 0:
+                    line = item.price * item.qty
+                    if item.taxable:
+                        line = line * (1.0 + tax_rate)
+                    subtotal += line
+            if subtotal > 100 and discount > 0:
+                subtotal = subtotal * (1.0 - discount)
+            total += subtotal
+    return round(total, 2)""",
+            "score": "MI=54.81, Riesgo=45.19",
+            "explanation": "Más volumen de Halstead, decisiones y líneas reducen el MI y elevan el riesgo",
         },
     },
 }
@@ -679,7 +714,7 @@ Los umbrales de esta página son los del perfil <code>{profile}</code> con el qu
 y <code>high</code>) en cuatro niveles: <em>Baja</em>, <em>Media</em>, <em>Alta</em> y
 <em>Muy alta</em>. Los niveles <em>Alta</em> y <em>Muy alta</em> son alertas y restan en la
 puntuación de calidad. Las funciones y los métodos se evalúan con todas las métricas; las clases,
-solo con las de clase (LCOM4, acoplamiento avanzado y tamaño).</p>
+solo con las de clase (LCOM4, acoplamiento avanzado, profundidad de herencia y tamaño).</p>
 </div>
 {sections}
 </article>"""
@@ -794,7 +829,12 @@ solo con las de clase (LCOM4, acoplamiento avanzado y tamaño).</p>
         """
         try:
             try:
-                thresholds = get_threshold_config().get_thresholds(metric.name)
+                if metric.name in self.registry.get_available_metrics():
+                    thresholds = get_threshold_config().get_thresholds(metric.name)
+                elif hasattr(metric, "get_thresholds"):
+                    thresholds = metric.get_thresholds()
+                else:
+                    thresholds = get_threshold_config().get_thresholds(metric.name)
             except Exception:
                 thresholds = metric.get_default_thresholds()
             low, medium, high = (

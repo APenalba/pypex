@@ -205,6 +205,28 @@ class TestLevels:
         assert logical["fullyQualifiedName"] == "svc.Service.run"
         assert logical["kind"] == "member"
 
+    def test_recursive_depth2_entities_preserve_qualified_names(self):
+        bad_method = _entity("bad_method", "method", {"cyclomatic_complexity": 55}, line=6)
+        inner_cls = _entity("Inner", "class", {}, line=3, children=[bad_method])
+        outer_cls = _entity("Outer", "class", {}, line=1, children=[inner_cls])
+        inner_fn = _entity("inner", "function", {"cyclomatic_complexity": 25}, line=15)
+        outer_fn = _entity(
+            "outer", "function", {"cyclomatic_complexity": 2}, line=10, children=[inner_fn]
+        )
+
+        results = _results(_project(_file("pkg/nested.py", outer_cls, outer_fn)))
+
+        assert len(results) == 2
+        by_fqn = {
+            r["locations"][0]["logicalLocations"][0]["fullyQualifiedName"]: r for r in results
+        }
+        assert "nested.Outer.Inner.bad_method" in by_fqn
+        assert (
+            "'Outer.Inner.bad_method'" in by_fqn["nested.Outer.Inner.bad_method"]["message"]["text"]
+        )
+        assert "nested.outer.inner" in by_fqn
+        assert "'outer.inner'" in by_fqn["nested.outer.inner"]["message"]["text"]
+
     def test_one_result_per_metric_of_an_entity(self):
         entity = _entity("f", "function", {"cyclomatic_complexity": 55, "cognitive_complexity": 60})
 
@@ -348,6 +370,48 @@ class TestLocations:
         assert artifact["uri"] == "my%20pkg/m%C3%B3d%231.py"
         assert artifact["uriBaseId"] == "%SRCROOT%"
 
+    def test_relative_dotdot_outside_base_never_uses_srcroot(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        monkeypatch.chdir(repo)
+        project = _project(
+            _file("../other/mod.py", _entity("f", "function", {"cyclomatic_complexity": 55}))
+        )
+
+        artifact = _results(project, base_path=repo)[0]["locations"][0]["physicalLocation"][
+            "artifactLocation"
+        ]
+
+        assert ".." not in artifact["uri"]
+        assert "uriBaseId" not in artifact
+        assert artifact["uri"] == (tmp_path / "other" / "mod.py").resolve().as_uri()
+
+    def test_relative_internal_dotdot_is_normalized_under_srcroot(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        project = _project(
+            _file("pkg/sub/../mod.py", _entity("f", "function", {"cyclomatic_complexity": 55}))
+        )
+
+        artifact = _results(project, base_path=tmp_path)[0]["locations"][0]["physicalLocation"][
+            "artifactLocation"
+        ]
+
+        assert artifact == {"uri": "pkg/mod.py", "uriBaseId": "%SRCROOT%"}
+
+    def test_base_path_is_honored_for_relative_file_paths(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        monkeypatch.chdir(tmp_path)
+        project = _project(
+            _file("repo/pkg/mod.py", _entity("f", "function", {"cyclomatic_complexity": 55}))
+        )
+
+        artifact = _results(project, base_path=repo)[0]["locations"][0]["physicalLocation"][
+            "artifactLocation"
+        ]
+
+        assert artifact == {"uri": "pkg/mod.py", "uriBaseId": "%SRCROOT%"}
+
     def test_results_sorted_by_file_and_line(self):
         project = _project(
             _file("pkg/b.py", _entity("b", "function", {"cyclomatic_complexity": 55}, line=1)),
@@ -448,6 +512,11 @@ class TestRegistrationAndOutput:
         sarif = _sarif(_project())
 
         assert sarif["runs"][0]["results"] == []
+
+    def test_root_base_path_produces_valid_file_uri(self):
+        sarif = SARIFReporter(base_path=Path("/")).build_sarif(_project())
+
+        assert sarif["runs"][0]["originalUriBaseIds"]["%SRCROOT%"]["uri"] == "file:///"
 
 
 @pytest.mark.parametrize(

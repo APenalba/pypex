@@ -35,7 +35,7 @@ from pypex.core.results import (
     FileAnalysisResult,
     ProjectAnalysisResult,
 )
-from pypex.reporters._labels import metric_display_name
+from pypex.reporters._labels import format_metric_reading
 from pypex.reporters._quality import finite_or_none
 from pypex.reporters.sarif_reporter import LEVELS, SARIFReporter, format_metric_value
 from pypex.services.logging_service import get_logger
@@ -68,13 +68,20 @@ def xml_text(value: Any) -> str:
     return _INVALID_XML_CHARS.sub("�", str(value))
 
 
-def _display_path(path: Any) -> str:
-    """Ruta POSIX relativa al directorio de trabajo (en CI, la raíz del repositorio).
+def _display_path(path: Any, base_path: Path | None = None) -> str:
+    """Ruta POSIX relativa a ``base_path`` (por defecto, el directorio de trabajo).
 
-    Las rutas fuera de él se dejan tal cual.
+    Las rutas vacías se devuelven como cadena vacía en lugar de ``"."``; las rutas fuera
+    de la base se dejan tal cual.
     """
-    resolved, base = Path(path).resolve(), Path.cwd().resolve()
-    return resolved.relative_to(base).as_posix() if resolved.is_relative_to(base) else str(path)
+    if path is None:
+        return ""
+    text = str(path)
+    if text in ("", "."):
+        return ""
+    resolved = Path(path).resolve()
+    base = (base_path if base_path is not None else Path.cwd()).resolve()
+    return resolved.relative_to(base).as_posix() if resolved.is_relative_to(base) else text
 
 
 def _seconds(milliseconds: Any) -> str:
@@ -90,16 +97,24 @@ class JUnitReporter:
         output_path: Ruta donde se escribe el reporte.
         min_level: Nivel PyPex mínimo para que una métrica haga fallar su testcase
             (``"medium"``, ``"high"`` o ``"very_high"``).
+        base_path: Directorio respecto al que se muestran las rutas de los archivos.
+            Por defecto, el directorio de trabajo al generar el reporte.
     """
 
-    def __init__(self, output_path: str | Path = "pypex_report.xml", min_level: str = "high"):
+    def __init__(
+        self,
+        output_path: str | Path = "pypex_report.xml",
+        min_level: str = "high",
+        base_path: str | Path | None = None,
+    ):
         if min_level not in LEVELS:
             raise ValueError(
                 f"Nivel mínimo no válido: {min_level!r}. Niveles disponibles: {', '.join(LEVELS)}"
             )
         self.output_path = output_path
         self.min_level = min_level
-        self._classifier = SARIFReporter(min_level=min_level)
+        self.base_path = Path(base_path) if base_path is not None else None
+        self._classifier = SARIFReporter(min_level=min_level, base_path=base_path)
 
     # --- API pública -------------------------------------------------------------------
 
@@ -132,7 +147,7 @@ class JUnitReporter:
         """Elemento ``<testsuites>`` con una ``<testsuite>`` por archivo."""
         issues = self._classifier.classify_entities(analysis_results)
         suites = [
-            _FileScope(file_key, file_result, issues, self.min_level).suite()
+            _FileScope(file_key, file_result, issues, self.min_level, self.base_path).suite()
             for file_key, file_result in sorted(analysis_results.files.items())
         ]
         suites.extend(_global_errors_suites(analysis_results.global_errors))
@@ -177,11 +192,17 @@ def _global_errors_suites(errors: list[AnalysisError]) -> list[ET.Element]:
 
 
 def _iter_entities(file_result: FileAnalysisResult) -> Iterator[tuple[EntityAnalysisResult, str]]:
-    """Entidades del archivo seguidas de sus hijos, con nombre cualificado (``Clase.metodo``)."""
-    for entity in file_result.entities:
-        yield entity, entity.name
-        for child in entity.children:
-            yield child, f"{entity.name}.{child.name}"
+    """Entidades del archivo y sus descendientes con nombre cualificado (``Outer.Inner.m``)."""
+
+    def _walk(
+        entities: list[EntityAnalysisResult], prefix: str = ""
+    ) -> Iterator[tuple[EntityAnalysisResult, str]]:
+        for entity in entities:
+            name = f"{prefix}.{entity.name}" if prefix else entity.name
+            yield entity, name
+            yield from _walk(entity.children, name)
+
+    yield from _walk(file_result.entities)
 
 
 # --- Testcases -------------------------------------------------------------------------
@@ -195,6 +216,7 @@ class _FileScope:
     file_result: FileAnalysisResult
     issues: Issues
     min_level: str
+    base_path: Path | None = None
 
     def suite(self) -> ET.Element:
         if self.file_result.was_successful:
@@ -203,13 +225,15 @@ class _FileScope:
             ]
         else:
             cases = [self.parse_error_case()]
-        return _suite(_display_path(self.file_key), cases, self.file_result.analysis_time_ms)
+        return _suite(
+            _display_path(self.file_key, self.base_path), cases, self.file_result.analysis_time_ms
+        )
 
     def testcase(self, name: str, line: Any) -> ET.Element:
         attributes = {
             "classname": xml_text(self.file_result.module_name or Path(self.file_key).stem),
             "name": xml_text(name),
-            "file": xml_text(_display_path(self.file_result.file_path)),
+            "file": xml_text(_display_path(self.file_result.file_path, self.base_path)),
             "line": str(_positive_line(line)),
             "time": "0.000",
         }
@@ -245,21 +269,23 @@ def _failure(subject: str, metrics: dict[str, tuple[float, str]], min_level: str
 
 def _metric_detail(metric_name: str, issue: tuple[float, str]) -> str:
     value, level = issue
-    return (
-        f"{metric_display_name(metric_name)} = {format_metric_value(value)} "
-        f"(nivel {_LEVEL_LABELS[level]})"
-    )
+    reading = format_metric_reading(metric_name, value, format_metric_value(value))
+    return f"{reading} (nivel {_LEVEL_LABELS[level]})"
 
 
 def _global_error_case(index: int, error: AnalysisError) -> ET.Element:
-    attributes = {"classname": SUITES_NAME, "name": f"{error.component}-{index}", "time": "0.000"}
+    attributes = {
+        "classname": xml_text(SUITES_NAME),
+        "name": xml_text(f"{error.component}-{index}"),
+        "time": "0.000",
+    }
     case = ET.Element("testcase", attributes)
     case.append(_error([_error_message(error)], GLOBAL_ERROR_TYPE))
     return case
 
 
 def _error(messages: list[str], error_type: str) -> ET.Element:
-    error = ET.Element("error", message=xml_text(messages[0]), type=error_type)
+    error = ET.Element("error", message=xml_text(messages[0]), type=xml_text(error_type))
     error.text = xml_text("\n".join(messages))
     return error
 

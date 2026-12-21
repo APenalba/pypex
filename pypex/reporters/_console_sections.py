@@ -20,9 +20,11 @@ from pypex.reporters._console_style import (
     metric_status,
     plural,
     quality_color,
+    sanitize_terminal_text,
 )
 from pypex.reporters._labels import metric_abbreviation
 from pypex.reporters._quality import (
+    as_int,
     extract_overall_score,
     format_score,
     get_quality_level,
@@ -118,9 +120,15 @@ def quiet_line(results: ProjectAnalysisResult, score: float, paint: Paint) -> st
     if not stats["total_files"]:
         status_icon = Icons.INFO  # Proyecto vacío: no hay tasa de éxito que evaluar
     else:
-        status_icon = Icons.SUCCESS if stats["success_rate"] >= 90 else Icons.WARNING
+        level = get_quality_level(score)
+        if level == "critical" or stats["success_rate"] == 0:
+            status_icon = Icons.ERROR
+        elif stats["success_rate"] < 90 or level in ("poor", "fair"):
+            status_icon = Icons.WARNING
+        else:
+            status_icon = Icons.SUCCESS
     return (
-        f"{status_icon} {results.project_name}: "
+        f"{status_icon} {sanitize_terminal_text(results.project_name)}: "
         f"{stats['successful_files']}/{stats['total_files']} archivos, "
         f"{stats['total_lines_of_code']} LOC, "
         f"Calidad: {paint(f'{format_score(score)}/100', quality_color(score))}"
@@ -130,7 +138,7 @@ def quiet_line(results: ProjectAnalysisResult, score: float, paint: Paint) -> st
 def header_lines(results: ProjectAnalysisResult, width: int, paint: Paint) -> list[str]:
     """Encabezado del reporte."""
     separator = paint("═" * width, Colors.CYAN)
-    title = f"🔍 Reporte de análisis PyPex - {results.project_name}"
+    title = f"🔍 Reporte de análisis PyPex - {sanitize_terminal_text(results.project_name)}"
     return [
         separator,
         paint(title.center(width), Colors.BRIGHT_CYAN + Colors.BOLD),
@@ -202,38 +210,59 @@ def quality_lines(reports: QualityReports, paint: Paint, *, detailed: bool) -> l
 
 def _breakdown_lines(quality_report: dict | None, advanced_report: dict | None) -> list[str]:
     """Desglose por métrica de la evaluación de calidad."""
+    has_advanced_metrics = advanced_report is not None and isinstance(
+        advanced_report.get("metrics_analysis"), dict
+    )
+    metric_lines = (
+        _complexity_level_lines(advanced_report)
+        if has_advanced_metrics
+        else _problematic_entity_lines(quality_report)
+    )
     lines = [
         *_critical_score_lines(quality_report, advanced_report),
-        *_complexity_level_lines(advanced_report),
-        *_problematic_entity_lines(quality_report),
+        *metric_lines,
     ]
     return ["   Desglose:", *lines] if lines else []
 
 
 def _critical_score_lines(quality_report: dict | None, advanced_report: dict | None) -> list[str]:
-    """Puntuación del análisis avanzado, solo cuando también hay análisis básico."""
+    """Puntuación del análisis avanzado, solo cuando difiere de la básica."""
     if quality_report is None or advanced_report is None:
         return []
     critical_score = advanced_report.get("overall_score")
     if not is_finite_number(critical_score):
         return []
+    basic_score = quality_report.get("overall_quality_score")
+    if is_finite_number(basic_score) and format_score(critical_score) == format_score(basic_score):
+        return []
     return [f"   ├─ Puntuación crítica: {critical_score:.1f}/100"]
 
 
 def _complexity_level_lines(advanced_report: dict | None) -> list[str]:
-    """Entidades en nivel alto y medio por métrica."""
+    """Entidades en nivel muy alto y alto por métrica (sin solapamiento)."""
     if advanced_report is None:
         return []
+    metrics_analysis = advanced_report.get("metrics_analysis")
+    if not isinstance(metrics_analysis, dict):
+        return []
     lines = []
-    for metric, values in advanced_report.get("metrics_analysis", {}).items():
+    for metric, values in metrics_analysis.items():
         if not isinstance(values, dict):
             continue
-        high = values.get("high_complexity_entities", 0)
-        medium = values.get("medium_complexity_entities", 0)
-        if high or medium:
-            lines.append(
-                f"   ├─ {metric_label(metric)}: {high} en nivel alto, {medium} en nivel medio"
-            )
+        raw_very_high = values.get("very_high_entities", values.get("high_complexity_entities", 0))
+        very_high = max(0, as_int(raw_very_high))
+        if "high_only_entities" in values:
+            high_only = max(0, as_int(values["high_only_entities"]))
+        else:
+            at_least_high = max(0, as_int(values.get("medium_complexity_entities", 0)))
+            high_only = max(0, at_least_high - very_high)
+        parts = []
+        if very_high:
+            parts.append(f"{very_high} en nivel muy alto")
+        if high_only:
+            parts.append(f"{high_only} en nivel alto")
+        if parts:
+            lines.append(f"   ├─ {metric_label(metric)}: {', '.join(parts)}")
     return lines
 
 
@@ -254,6 +283,22 @@ def _problematic_entity_lines(quality_report: dict | None) -> list[str]:
     return lines
 
 
+def _present_metrics(results: ProjectAnalysisResult) -> set[str] | None:
+    """Nombres de métricas presentes en funciones/métodos, o None si no hay entidades."""
+    found: set[str] = set()
+    has_callable = False
+    for file_res in results.files.values():
+        if not file_res.was_successful:
+            continue
+        for entity in file_res.iter_entities():
+            if entity.entity_type in ("function", "method"):
+                has_callable = True
+                raw = getattr(entity.metrics, "metrics", None)
+                if isinstance(raw, dict):
+                    found.update(raw.keys())
+    return found if has_callable else None
+
+
 def overview_lines(
     processor: ResultsProcessor, results: ProjectAnalysisResult, paint: Paint
 ) -> list[str]:
@@ -263,7 +308,11 @@ def overview_lines(
     try:
         project_report = processor.create_project_report(results)
         lines.extend(_size_summary_lines(project_report, paint))
-        lines.extend(_totals_summary_lines(project_report, len(results.files), paint))
+        lines.extend(
+            _totals_summary_lines(
+                project_report, len(results.files), paint, _present_metrics(results)
+            )
+        )
     except Exception as e:
         logger.debug(f"Error en project overview: {e}")
 
@@ -283,7 +332,10 @@ def _size_summary_lines(project_report: dict[str, Any], paint: Paint) -> list[st
 
 
 def _totals_summary_lines(
-    project_report: dict[str, Any], file_count: int, paint: Paint
+    project_report: dict[str, Any],
+    file_count: int,
+    paint: Paint,
+    present_metrics: set[str] | None = None,
 ) -> list[str]:
     """Complejidad y volumen totales del proyecto."""
     totals = project_report.get("totals", {})
@@ -291,14 +343,19 @@ def _totals_summary_lines(
     cog_total = totals.get("cognitive_complexity", 0)
     loc_total = totals.get("lines_of_code", 0)
 
-    cc_color = complexity_color(cc_total / max(file_count, 1))
-    cog_color = complexity_color(cog_total / max(file_count, 1), "cognitive_complexity")
+    parts: list[str] = []
+    if present_metrics is None or "cyclomatic_complexity" in present_metrics or cc_total:
+        cc_color = complexity_color(cc_total / max(file_count, 1))
+        parts.append(f"CC {paint(f'{cc_total:.0f}', cc_color)}")
+    if present_metrics is None or "cognitive_complexity" in present_metrics or cog_total:
+        cog_color = complexity_color(cog_total / max(file_count, 1), "cognitive_complexity")
+        parts.append(f"Cognitiva {paint(f'{cog_total:.0f}', cog_color)}")
 
-    return [
-        f"   🔄 Complejidad total: CC {paint(f'{cc_total:.0f}', cc_color)}, "
-        f"Cognitiva {paint(f'{cog_total:.0f}', cog_color)}",
-        f"   📊 Volumen de código: {paint(f'{loc_total:,}', Colors.CYAN)} líneas",
-    ]
+    lines: list[str] = []
+    if parts:
+        lines.append(f"   🔄 Complejidad total: {', '.join(parts)}")
+    lines.append(f"   📊 Volumen de código: {paint(f'{loc_total:,}', Colors.CYAN)} líneas")
+    return lines
 
 
 def statistics_lines(
@@ -420,10 +477,13 @@ def _hot_spot_line(position: int, spot: dict[str, Any], paint: Paint) -> str:
         + paint(f"{value:.0f}", complexity_color(value, metric_name))
         for metric_name, value in spot["metrics"].items()
     )
-    file_display = Path(spot["file_path"]).name if spot["file_path"] else "desconocido"
+    file_display = (
+        sanitize_terminal_text(Path(spot["file_path"]).name) if spot["file_path"] else "desconocido"
+    )
     line_info = f":{spot['line_start']}" if spot.get("line_start") else ""
     location = paint(f"📍 {file_display}{line_info}", Colors.GRAY)
-    return f"   {position}. {spot['entity_name']}() - {values} {location}"
+    entity_display = sanitize_terminal_text(spot["entity_name"])
+    return f"   {position}. {entity_display}() - {values} {location}"
 
 
 def error_lines(
@@ -453,8 +513,10 @@ def _error_detail_lines(errors: list[AnalysisError]) -> list[str]:
     """Primeros errores de un grupo."""
     lines = []
     for error in errors[:3]:
-        file_info = f" en {Path(error.file_path).name}" if error.file_path else ""
-        lines.append(f"      • {error.message}{file_info}")
+        file_info = (
+            f" en {sanitize_terminal_text(Path(error.file_path).name)}" if error.file_path else ""
+        )
+        lines.append(f"      • {sanitize_terminal_text(error.message)}{file_info}")
 
     if len(errors) > 3:
         lines.append(f"      ... y {len(errors) - 3} más")
@@ -462,12 +524,21 @@ def _error_detail_lines(errors: list[AnalysisError]) -> list[str]:
 
 
 def recommendation_lines(
-    reports: QualityReports, style: RecommendationStyle, paint: Paint
+    reports: QualityReports,
+    style: RecommendationStyle,
+    paint: Paint,
+    *,
+    has_failures: bool = False,
 ) -> list[str]:
     """Primeras recomendaciones del reporte que da la puntuación (igual que JSON y HTML)."""
     recommendations = select_recommendations(*reports)
 
     if not recommendations:
+        if has_failures:
+            warning = (
+                f"{Icons.WARNING} No hay recomendaciones disponibles debido a errores de análisis."
+            )
+            return [paint(warning, Colors.YELLOW + Colors.BOLD), ""]
         praise = f"{Icons.SUCCESS} ¡Excelente! No hay recomendaciones."
         return [paint(praise, Colors.GREEN + Colors.BOLD), ""]
 

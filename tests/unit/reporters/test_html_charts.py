@@ -7,7 +7,6 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from pypex.core.results import ProjectAnalysisResult
-from pypex.metrics.thresholds import get_threshold_config
 from pypex.reporters.html import HTMLRenderer
 from pypex.reporters.html.charts import (
     GAUGE_CIRCUMFERENCE,
@@ -22,7 +21,6 @@ from pypex.reporters.html.charts import (
 )
 from pypex.reporters.html.html_renderer import _hot_spot_bars
 from pypex.reporters.html.view_model import HotSpot
-from pypex.services.config_service import get_config
 from tests.unit.core.test_results_processor import _project_with_entities
 from tests.unit.reporters.test_html_renderer import (
     IMG_PAYLOAD,
@@ -36,15 +34,6 @@ from tests.unit.reporters.test_html_renderer import (
 # Atributos numéricos de geometría que nunca deben quedar NaN, infinitos o negativos
 GEOMETRY_ATTRS = ("x", "y", "width", "height", "cx", "cy", "r", "x1", "x2", "y1", "y2")
 SVG_NS = "{http://www.w3.org/2000/svg}"
-
-
-@pytest.fixture(autouse=True)
-def _reset_global_config():
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
 
 
 def _parse(svg: str) -> ET.Element:

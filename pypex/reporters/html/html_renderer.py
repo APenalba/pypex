@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from pypex.reporters._labels import metric_abbreviation, metric_display_name
-from pypex.reporters._quality import format_score
+from pypex.reporters._quality import format_score, is_finite_number
 
 from .charts import (
     MAX_HOTSPOT_BARS,
@@ -204,7 +204,13 @@ class HTMLRenderer:
         score = model.score
         quality = self.formatter.get_quality_class(score.value)
         high, very_high = model.issue_counts()
-        seconds = model.analysis_time_ms / 1000
+        time_display = (
+            f'<span class="stat-value">{model.analysis_time_ms / 1000:.2f}</span>'
+            '<span class="stat-unit">s</span>'
+            if is_finite_number(model.analysis_time_ms)
+            else '<span class="stat-value">N/D</span>'
+        )
+        multiplier = score.multiplier if is_finite_number(score.multiplier) else 1.0
         stats = (
             (
                 "Calidad",
@@ -229,13 +235,13 @@ class HTMLRenderer:
             ),
             (
                 "Tiempo",
-                f'<span class="stat-value">{seconds:.2f}</span><span class="stat-unit">s</span>',
+                time_display,
                 "de análisis",
             ),
             (
                 "Perfil",
                 f'<span class="stat-value stat-text">{esc(score.profile)}</span>',
-                f"umbrales ×{score.multiplier:g}",
+                f"umbrales ×{multiplier:g}",
             ),
         )
         items = "".join(
@@ -280,26 +286,21 @@ class HTMLRenderer:
         score = model.score
         high, very_high = model.issue_counts()
         profile = f"<code>{esc(score.profile)}</code>"
-        if score.analysis == "basic":
-            formula = (
-                "<p>Porcentaje de funciones, métodos y clases sin ninguna métrica en nivel "
-                f"alto: valor igual o superior al umbral <code>medium</code> del perfil {profile} "
-                f"(umbrales por defecto ×{score.multiplier:g}). Una entidad con varias métricas "
-                "altas cuenta una sola vez.</p>"
-            )
-        else:
-            formula = (
-                "<p>Cada entidad pesa 1 si alguna métrica alcanza el umbral <code>high</code> y "
-                f"0.5 si solo alcanza el <code>medium</code> del perfil {profile} (umbrales por "
-                f"defecto ×{score.multiplier:g}). La puntuación es 100 menos el porcentaje "
-                "ponderado de entidades con problemas.</p>"
-            )
+        multiplier = score.multiplier if is_finite_number(score.multiplier) else 1.0
+        formula = (
+            "<p>Cada entidad (función, método o clase) cuenta una sola vez según su peor nivel: "
+            "pesa 1 si alguna métrica alcanza el umbral <code>high</code> (Muy Alta) y 0.5 si "
+            f"solo alcanza <code>medium</code> (Alta) del perfil {profile} (umbrales por defecto "
+            f"×{multiplier:g}). La base es 100 menos el porcentaje ponderado de entidades con "
+            "problemas, multiplicada por la proporción de archivos analizados con éxito.</p>"
+        )
         return (
             '<details class="disclosure" id="score-details">'
             f"<summary>{icon('chevron', 14, 'disclosure-icon')}Cómo se calcula la puntuación</summary>"
             f'<div class="disclosure-body prose">{formula}'
-            "<p>Cada error crítico del análisis resta 10 puntos (como máximo 50). Las clases solo "
-            "se evalúan con sus métricas propias (LCOM4, acoplamiento avanzado y tamaño).</p>"
+            "<p>Cada error crítico ajeno a archivos fallidos resta 10 puntos (como máximo 50). "
+            "Las clases solo se evalúan con sus métricas propias (LCOM4, acoplamiento avanzado, "
+            "profundidad de herencia y tamaño).</p>"
             f'<dl class="kv kv-inline">'
             f'<div><dt>Entidades evaluadas</dt><dd class="num">{format_number(score.total_entities)}</dd></div>'
             f'<div><dt>En nivel alto</dt><dd class="num">{high}</dd></div>'
@@ -477,7 +478,10 @@ class HTMLRenderer:
             "cogc": row.max_value("cognitive_complexity"),
             "issues": row.issue_count,
         }
-        data = " ".join(f'data-{key}="{value:g}"' for key, value in values.items())
+        data = " ".join(
+            f'data-{key}="{value:g}"' if is_finite_number(value) else f'data-{key}="0"'
+            for key, value in values.items()
+        )
         cells = "".join(
             f'<td class="num">{format_number(values[key])}</td>' for key, _, _ in FILE_SORT_COLUMNS
         )
@@ -537,12 +541,20 @@ class HTMLRenderer:
             f'<th scope="col">Otras alertas</th></tr></thead><tbody>{rows}</tbody></table></div>'
         )
 
+    @staticmethod
+    def _format_alert(name: str, value: float) -> str:
+        label = esc(metric_label(name))
+        if name == "maintainability_index":
+            mi = round(max(0.0, 100.0 - float(value)), 2)
+            return f"{label} {esc(format_number(mi))} (riesgo {esc(format_number(value))})"
+        return f"{label} {esc(format_number(value))}"
+
     def _entity_row(self, entity: EntityRow) -> str:
         display = entity.name.rsplit(".", 1)[-1] if entity.depth else entity.name
         cells = "".join(self._metric_cell(entity, name) for name, _ in ENTITY_COLUMNS)
         shown = {name for name, _ in ENTITY_COLUMNS}
         others = ", ".join(
-            f"{esc(metric_label(name))} {esc(format_number(value))}"
+            self._format_alert(name, value)
             for name, (value, _) in entity.issues.items()
             if name not in shown
         )
@@ -597,6 +609,8 @@ class HTMLRenderer:
                 f"{''.join(f'<li>{esc(item)}</li>' for item in items)}</ul></div>"
                 for priority, items in model.recommendations.items()
             )
+        elif model.successful_files == 0 and model.failed_files > 0:
+            body = _empty("No se pudieron generar recomendaciones debido a errores de análisis.")
         else:
             body = _empty(
                 f"Ninguna métrica supera los umbrales del perfil {profile}: no hay nada que recomendar."

@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pypex.core._metric_values import is_evaluated
 from pypex.core.results import (
     EntityAnalysisResult,
     ErrorSeverity,
@@ -452,13 +453,15 @@ class ReportModelBuilder:
         file_result: FileAnalysisResult,
         classify: Callable[[EntityAnalysisResult], dict[str, tuple[float, str]]],
     ) -> list[EntityRow]:
-        rows = []
-        for entity in file_result.entities:
-            rows.append(self._entity_row(entity, entity.name, 0, classify))
-            rows.extend(
-                self._entity_row(child, f"{entity.name}.{child.name}", 1, classify)
-                for child in entity.children
-            )
+        rows: list[EntityRow] = []
+
+        def _walk(entities: list[EntityAnalysisResult], prefix: str, depth: int) -> None:
+            for entity in entities:
+                name = f"{prefix}.{entity.name}" if prefix else entity.name
+                rows.append(self._entity_row(entity, name, depth, classify))
+                _walk(entity.children, name, depth + 1)
+
+        _walk(file_result.entities, "", 0)
         return rows
 
     def _entity_row(
@@ -475,6 +478,7 @@ class ReportModelBuilder:
             else finite_or_none(self.processor.get_metric_scalar(entity, metric_name))
             for metric_name, _ in ENTITY_COLUMNS
         }
+        evaluated = self._evaluated_values(entity)
         return EntityRow(
             name=name,
             entity_type=entity.entity_type,
@@ -482,8 +486,19 @@ class ReportModelBuilder:
             depth=depth,
             values=values,
             issues=classify(entity),
-            base_level=self._base_level(values, entity.entity_type),
+            base_level=self._base_level(evaluated, entity.entity_type),
         )
+
+    def _evaluated_values(self, entity: EntityAnalysisResult) -> dict[str, float | None]:
+        """Escalares finitos de todas las métricas evaluables presentes en ``entity``."""
+        raw_metrics = getattr(entity.metrics, "metrics", None)
+        if not isinstance(raw_metrics, dict):
+            return {}
+        return {
+            metric_name: finite_or_none(self.processor.get_metric_scalar(entity, metric_name))
+            for metric_name in raw_metrics
+            if is_evaluated(entity, metric_name)
+        }
 
     def _base_level(self, values: dict[str, float | None], entity_type: str) -> str:
         """``medium`` si alguna métrica pasa del nivel bajo; si no, ``low``.

@@ -1,6 +1,7 @@
 """Colores, iconos y criterios de coloreado del reporte de consola."""
 
 import os
+import re
 from collections.abc import Callable
 from typing import TextIO
 
@@ -9,6 +10,14 @@ from pypex.reporters._quality import get_quality_level, is_finite_number, thresh
 
 # Función que aplica un color ANSI a un texto (``ConsoleReporter.colorize``)
 Paint = Callable[[str, str], str]
+
+# Caracteres de control C0 y C1 (incluido ESC \x1b y CSI \x9b)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal_text(text: object) -> str:
+    """Neutraliza secuencias de control ANSI/C0/C1 en texto no confiable (p. ej. nombres de archivo)."""
+    return _CONTROL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", str(text))
 
 
 class Colors:
