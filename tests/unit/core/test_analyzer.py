@@ -348,15 +348,13 @@ class TestAnalyzeFile:
         analyzer = Analyzer(mock_parser, mock_file_processor)
         result = analyzer.analyze_file(temp_python_file)
 
-        # Verify fallback was used
+        # Verify fallback was used and marked as failed (no metrics were computed)
         assert isinstance(result, FileAnalysisResult)
-        assert len(result.errors) >= 1  # Warning about astroid failure
-        assert any(
-            result.errors[i].severity == ErrorSeverity.WARNING for i in range(len(result.errors))
-        )
-        assert any(
-            "Astroid analysis failed" in result.errors[i].message for i in range(len(result.errors))
-        )
+        assert result.was_successful is False
+        assert result.basic_ast_data == {"lines": 10}
+        assert len(result.errors) == 1
+        assert result.errors[0].severity == ErrorSeverity.ERROR
+        assert "Astroid analysis failed" in result.errors[0].message
 
         # Verify AST fallback was called
         mock_parser.parse_file.assert_called_once_with(str(temp_python_file))
@@ -366,12 +364,10 @@ class TestAnalyzeFile:
     def test_analyze_file_critical_error(
         self, mock_logger, mock_file_processor, mock_parser, temp_python_file
     ):
-        """Prueba el manejo de errores críticos durante el análisis."""
-        # Setup parser to fail critically - simular que el bloque try/except principal capture una excepción
+        """Prueba el manejo de errores cuando fallan tanto Astroid como AST estándar."""
         mock_parser.parse_with_astroid.side_effect = Exception("Critical error")
         mock_parser.parse_file.side_effect = Exception("AST also failed")
 
-        # Mock del visitor de astroid para que también falle
         with patch("pypex.core._file_analysis.AstroidNodeVisitor") as mock_visitor_class:
             mock_visitor_class.side_effect = Exception("Visitor failed")
 
@@ -379,10 +375,9 @@ class TestAnalyzeFile:
             result = analyzer.analyze_file(temp_python_file)
 
         assert isinstance(result, FileAnalysisResult)
-        assert len(result.errors) >= 1
-        # Should have at least a warning from astroid failure
-        warning_errors = [e for e in result.errors if e.severity == ErrorSeverity.WARNING]
-        assert len(warning_errors) >= 1
+        assert result.was_successful is False
+        assert len(result.errors) == 1
+        assert result.errors[0].severity == ErrorSeverity.ERROR
 
     def test_analyze_file_with_custom_config(
         self, mock_file_processor, mock_parser, temp_python_file
@@ -882,11 +877,9 @@ class TestAnalyzerEdgeCases:
             result = analyzer.analyze_file(temp_python_file)
 
         assert isinstance(result, FileAnalysisResult)
-        # Should have at least one error from the critical error handling
-        assert len(result.errors) >= 1
-        # Should contain warning from astroid failure and potentially critical error
-        error_severities = [e.severity for e in result.errors]
-        assert ErrorSeverity.WARNING in error_severities
+        assert result.was_successful is False
+        assert len(result.errors) == 1
+        assert result.errors[0].severity == ErrorSeverity.ERROR
 
     def test_analyze_last_return_path(self, mock_file_processor, mock_parser):
         """Prueba el último path de return en el método analyze."""
@@ -1300,11 +1293,9 @@ class TestAnalyzerConcurrencyAndPerformance:
             result = analyzer.analyze_file(temp_python_file)
 
         assert isinstance(result, FileAnalysisResult)
-        # Should have at least one error from the critical error handling
-        assert len(result.errors) >= 1
-        # Should contain warning from astroid failure and potentially critical error
-        error_severities = [e.severity for e in result.errors]
-        assert ErrorSeverity.WARNING in error_severities
+        assert result.was_successful is False
+        assert len(result.errors) == 1
+        assert result.errors[0].severity == ErrorSeverity.ERROR
 
     def test_analyze_last_return_path(self, mock_file_processor, mock_parser):
         """Prueba el último path de return en el método analyze."""
@@ -1466,7 +1457,7 @@ class TestRealParsingOutcomes:
         assert result.failed_files == 1
         assert result.successful_files == 0
 
-    def test_astroid_failure_with_ast_fallback_is_successful(
+    def test_astroid_failure_with_ast_fallback_marks_file_failed_with_basic_data(
         self, mock_file_processor, temp_python_file
     ):
         parser = Mock(spec=IASTParser)
@@ -1476,8 +1467,9 @@ class TestRealParsingOutcomes:
         result = Analyzer(parser, mock_file_processor).analyze_file(temp_python_file)
 
         assert result.errors
-        assert all(e.severity == ErrorSeverity.WARNING for e in result.errors)
-        assert result.was_successful is True
+        assert all(e.severity == ErrorSeverity.ERROR for e in result.errors)
+        assert result.was_successful is False
+        assert result.basic_ast_data is not None
 
 
 class TestSingleFileRespectsFileProcessor:

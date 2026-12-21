@@ -537,6 +537,7 @@ class TestAnalyzerWithCache:
         assert child.entities[0].metrics.metrics["inheritance_depth"]["ancestors"] == 1.0
 
     def test_warm_run_does_not_parse_or_compute_metrics(self, project, cache_dir):
+        (project / "broken.py").unlink()  # todos los archivos válidos
         _analyze(project, cache_dir)
         with (
             patch.object(_file_analysis, "build_module_entity") as build,
@@ -547,6 +548,24 @@ class TestAnalyzerWithCache:
         build.assert_not_called()
         apply_metrics.assert_not_called()
         rebuild.assert_not_called()
+
+    def test_project_metrics_not_cached_when_a_file_failed(self, project, cache_dir):
+        """Con un archivo roto las métricas de proyecto se recalculan (no se cachean)."""
+        cold, _ = _analyze(project, cache_dir)
+        assert cold.failed_files == 1
+        with (
+            patch.object(
+                _file_analysis, "apply_module_metrics", wraps=_file_analysis.apply_module_metrics
+            ) as apply_metrics,
+            patch.object(
+                _file_analysis, "rebuild_module_entity", wraps=_file_analysis.rebuild_module_entity
+            ) as rebuild,
+        ):
+            warm, _ = _analyze(project, cache_dir)
+        apply_metrics.assert_not_called()  # los archivos válidos sí vienen de la caché
+        assert rebuild.call_count == len(_PROJECT_FILES) - 1
+        _assert_identical(warm, cold)
+        assert not list((cache_dir / "entries" / "projects").rglob("*.json"))
 
     def test_edit_invalidates_only_dependents(self, project, cache_dir):
         _analyze(project, cache_dir)

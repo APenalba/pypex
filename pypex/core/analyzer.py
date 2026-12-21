@@ -9,16 +9,21 @@ resultado de un archivo) y ``_project_analysis`` (resultado, progreso y métrica
 proyecto). ``Analyzer`` los orquesta.
 
 Con ``max_workers > 1`` los archivos de un proyecto se analizan en paralelo en
-procesos independientes (``ProcessPoolExecutor``). Cada proceso devuelve el
+procesos independientes (``ProcessPoolExecutor``). Cada proceso recibe el perfil de
+umbrales activo, la configuración (con los umbrales personalizados) y las métricas
+registradas en este proceso (también las opcionales o propias), y devuelve el
 ``FileAnalysisResult`` (serializable) de su archivo; los resultados se registran en el
 orden de los archivos y las métricas de proyecto se calculan en el proceso principal,
-así que el resultado es idéntico al del análisis secuencial.
+así que el resultado es idéntico al del análisis secuencial con cualquier perfil. Los
+procesos no abren el ``--log-file`` (solo el proceso principal escribe en él).
 
 Con ``cache_dir`` los resultados de los archivos de un proyecto se guardan en una caché
 en disco (``_cache.AnalysisCache``) por hash de su contenido y del de los archivos que
 importan. En el siguiente análisis solo se vuelven a analizar los archivos que cambiaron
 (o que dependen de uno que cambió); las métricas de proyecto se reutilizan si no cambió
-ninguno. El resultado es idéntico al de un análisis sin caché.
+ninguno (y solo se guardan si todos los archivos se analizaron sin errores y todas sus
+entidades de módulo se pudieron construir). El resultado es idéntico al de un análisis
+sin caché.
 
 Classes:
     Analyzer: Coordinador principal del proceso de análisis
@@ -33,14 +38,16 @@ from __future__ import annotations
 import atexit
 import dataclasses
 import gc
+import importlib
 import multiprocessing
 import pickle
 import sys
 import sysconfig
 import time
+import warnings
 from collections.abc import Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 
@@ -58,6 +65,7 @@ from pypex.core.interfaces import (
 )
 from pypex.core.project import Project
 from pypex.core.results import ErrorSeverity
+from pypex.metrics.thresholds import THRESHOLD_PROFILES, get_threshold_config
 from pypex.parser.code_entities import Module as ModuleEntity
 from pypex.services.config_service import get_config
 from pypex.services.logging_service import configure_logging, get_logger
@@ -86,6 +94,18 @@ _LIBRARY_DIRS = tuple(
 def _elapsed_ms(start_time: float) -> float:
     """Milisegundos transcurridos desde ``start_time`` (``time.perf_counter()``)."""
     return (time.perf_counter() - start_time) * 1000
+
+
+def _profile_scope(config: dict[str, Any] | None) -> AbstractContextManager[None]:
+    """Ámbito con el ``thresholds_profile`` de ``config`` (si es válido) como perfil.
+
+    Honra el perfil de la configuración pasada a ``analyze_file``/``analyze_project``
+    sin cambiar el perfil activo global (``ThresholdConfig.profile_scope``).
+    """
+    profile = (config or {}).get("thresholds_profile")
+    if isinstance(profile, str) and profile in THRESHOLD_PROFILES:
+        return get_threshold_config().profile_scope(profile)
+    return nullcontext()
 
 
 def _new_metrics_engine(metrics: list[IMetric] | None) -> MetricsEngine:
@@ -211,6 +231,9 @@ class Analyzer(IAnalyzer):
         # Caché en disco (opcional) y su sesión, activa solo durante analyze_project
         self.cache = _new_cache(options)
         self._cache_session: ProjectCacheSession | None = None
+        # False si alguna entidad de módulo no se pudo construir durante el análisis
+        # del proyecto: sus métricas de proyecto no se guardan en la caché
+        self._module_entities_complete = True
         logger.debug("Analizador inicializado correctamente")
 
     def set_reporters(self, reporters: list[Any]) -> None:
@@ -240,8 +263,8 @@ class Analyzer(IAnalyzer):
         return self.metrics_engine
 
     def _effective_config(self, config: dict[str, Any] | None) -> dict[str, Any]:
-        """Configuración del análisis: la indicada o, si no hay, la global."""
-        return config or self.config.get_all()
+        """Configuración del análisis: la indicada (aunque esté vacía) o, si es None, la global."""
+        return config if config is not None else self.config.get_all()
 
     # --- Archivos --------------------------------------------------------------------
 
@@ -254,7 +277,9 @@ class Analyzer(IAnalyzer):
 
         Args:
             file_path: Ruta al archivo a analizar.
-            config: Configuración opcional para el análisis.
+            config: Configuración opcional para el análisis. Su ``thresholds_profile``
+                (si lo tiene) es el perfil con el que se calculan las métricas que
+                dependen de los umbrales, sin cambiar el perfil activo global.
 
         Returns:
             FileAnalysisResult: Resultados del análisis. Si el archivo no existe o no es
@@ -265,8 +290,9 @@ class Analyzer(IAnalyzer):
 
         validation_error = _file_analysis.file_validation_error(path)
         if validation_error is None:
-            result, source = _file_analysis.new_file_result(self.parser, path)
-            self._analyze_valid_file(path, source, result)
+            result, source = _file_analysis.new_file_result(self.parser, path, self._project_root)
+            with _profile_scope(config):
+                self._analyze_valid_file(path, source, result)
         else:
             result = _file_analysis.failed_file_result(path, validation_error, "file_analyzer")
 
@@ -293,23 +319,34 @@ class Analyzer(IAnalyzer):
     ) -> ModuleEntity | None:
         """Calcula las métricas del módulo con Astroid o, si falla, con AST estándar.
 
+        Un fallo al parsear con Astroid se registra con el componente
+        ``astroid_parser``; uno del motor de métricas sobre el árbol ya construido, con
+        ``metrics_engine``. En ambos casos se extraen métricas básicas con AST estándar.
+
         Returns:
             La entidad de módulo construida por Astroid (aunque fallen sus métricas), o
             None si Astroid no pudo construirla.
         """
-        module_entity: ModuleEntity | None = None
         try:
             logger.debug(f"Intentando análisis con astroid para {path}")
+            _scrub_foreign_astroid_attrs()
             module_entity = _file_analysis.build_module_entity(
                 self.parser, path, source, self._project_root
             )
-            if module_entity:
+        except Exception as e_astroid:
+            _file_analysis.apply_ast_fallback(self.parser, source, result, e_astroid)
+            return None
+        if module_entity:
+            try:
                 _file_analysis.apply_module_metrics(
                     self._ensure_metrics_engine(), module_entity, result
                 )
-            logger.debug(f"Análisis con astroid completado para {path}")
-        except Exception as e_astroid:
-            _file_analysis.apply_ast_fallback(self.parser, source, result, e_astroid)
+            except Exception as e_metrics:
+                _file_analysis.apply_ast_fallback(
+                    self.parser, source, result, e_metrics, component="metrics_engine"
+                )
+                return module_entity
+        logger.debug(f"Análisis con astroid completado para {path}")
         return module_entity
 
     # --- Proyectos -------------------------------------------------------------------
@@ -323,7 +360,9 @@ class Analyzer(IAnalyzer):
 
         Args:
             path: Ruta al directorio del proyecto
-            config: Configuración opcional para el análisis
+            config: Configuración opcional para el análisis (None: la global). Su
+                ``thresholds_profile`` se usa en todos los archivos (también en los
+                procesos de análisis), sin cambiar el perfil activo global.
 
         Returns:
             ProjectAnalysisResult: Resultados completos del análisis. Si la ruta no es un
@@ -335,7 +374,9 @@ class Analyzer(IAnalyzer):
         result = _project_analysis.directory_result(path_obj)
 
         if path_obj.exists() and path_obj.is_dir():
-            self._analyze_project_directory(path_obj, self._effective_config(config), result)
+            project_config = self._effective_config(config)
+            with _profile_scope(project_config):
+                self._analyze_project_directory(path_obj, project_config, result)
         else:
             _project_analysis.add_critical_error(
                 result,
@@ -354,15 +395,15 @@ class Analyzer(IAnalyzer):
         project_manager = self._create_project_manager(path_obj, result)
         if project_manager is None:
             return
-        _forget_project_modules()
+        _forget_project_modules(result.root_path)
         python_files = project_manager.python_files
-        self._cache_session = _open_cache_session(self, python_files, result)
-        try:
-            with _project_on_sys_path(result.root_path):
+        with _silence_astroid_warnings(), _project_on_sys_path(result.root_path):
+            self._cache_session = _open_cache_session(self, python_files, result)
+            try:
                 module_entities = self._analyze_project_files(python_files, project_config, result)
                 self._calculate_project_metrics(result, module_entities)
-        finally:
-            self._cache_session = None
+            finally:
+                self._cache_session = None
 
     def _calculate_project_metrics(
         self, result: ProjectAnalysisResult, module_entities: list[ModuleEntity]
@@ -372,11 +413,21 @@ class Analyzer(IAnalyzer):
         if session is not None and session.restore_project_metrics(result):
             return
         if module_entities:
+            _forget_project_modules(result.root_path)
+            for mod in module_entities:
+                node = getattr(mod, "astroid_node", None)
+                mod_name = getattr(mod, "name", None)
+                if (
+                    isinstance(node, astroid.nodes.Module)
+                    and isinstance(mod_name, str)
+                    and mod_name
+                ):
+                    astroid.MANAGER.astroid_cache[mod_name] = node
             _project_analysis.calculate_project_metrics(
                 self._ensure_metrics_engine(), result, module_entities
             )
         if session is not None:
-            session.store_project_metrics(result)
+            session.store_project_metrics(result, complete=self._module_entities_complete)
 
     def _create_project_manager(
         self, path_obj: Path, result: ProjectAnalysisResult
@@ -413,6 +464,7 @@ class Analyzer(IAnalyzer):
         setup = self._parallel_setup(to_analyze, project_config, result.root_path)
 
         self._module_cache = {}
+        self._module_entities_complete = True
         self._project_root = result.root_path
         try:
             if setup is None:
@@ -473,6 +525,8 @@ class Analyzer(IAnalyzer):
                 )
                 if rebuilt:
                     module_entities.append(rebuilt)
+                else:
+                    self._module_entities_complete = False
         return module_entities
 
     # --- Análisis secuencial -----------------------------------------------------------
@@ -515,6 +569,8 @@ class Analyzer(IAnalyzer):
             specific_metrics=self._specific_metrics,
             config=self.config.get_all(),
             project_root=project_root,
+            threshold_profile=get_threshold_config().active_profile,
+            registry_metrics=_registered_metric_instances(),
         )
         try:
             pickle.dumps((setup, project_config))
@@ -562,11 +618,17 @@ class Analyzer(IAnalyzer):
         """
         if self._record_cached_result(file_path, result, module_entities):
             return
-        file_result, detached = _worker_output(file_path, next(futures))
+        file_result, payload = _worker_output(file_path, next(futures))
         self._store_in_cache(file_path, file_result)
         _project_analysis.record_file_result(result, file_path, file_result)
-        if file_result.was_successful and detached is not None:
+        if not file_result.was_successful:
+            return
+        detached = _file_analysis.unpack_module_entity(payload)
+        if detached is not None:
             self._attach_module_entity(file_path, file_result, detached, module_entities)
+        elif payload is not None:
+            # La entidad llegó pero no se pudo leer: se reconstruye en este proceso
+            self._collect_module_entity(file_path, file_result, module_entities)
 
     def _attach_module_entity(
         self,
@@ -627,12 +689,18 @@ class Analyzer(IAnalyzer):
         file_result: FileAnalysisResult,
         module_entities: list[_ModuleSlot],
     ) -> None:
-        """Recopila entidades de módulo para el análisis de proyecto."""
+        """Recopila entidades de módulo para el análisis de proyecto.
+
+        Si no se puede construir, las métricas de proyecto quedan incompletas y no se
+        guardan en la caché.
+        """
         module_entity = _file_analysis.rebuild_module_entity(
             self.parser, file_path, self._project_root
         )
         if module_entity:
             module_entities.append(module_entity)
+        else:
+            self._module_entities_complete = False
 
     # --- Punto de entrada --------------------------------------------------------------
 
@@ -665,16 +733,42 @@ class Analyzer(IAnalyzer):
         return result
 
     def _analyze_single_file(self, path_obj: Path, config: dict[str, Any]) -> ProjectAnalysisResult:
-        """Analiza un archivo suelto como un proyecto de un solo archivo."""
+        """Analiza un archivo suelto como un proyecto de un solo archivo.
+
+        Igual que ``analyze_project``: la raíz (el directorio del archivo) se resuelve
+        sin resolver el propio archivo (un enlace simbólico conserva su nombre lógico,
+        como en el recorrido de un directorio), se olvidan los módulos de usuario de la
+        caché de Astroid, la raíz y el directorio padre de su paquete (si lo es) se
+        añaden a ``sys.path`` y se usa la caché en disco si la hay.
+        """
         result = _project_analysis.single_file_result(path_obj)
         exclusion_reason = _file_analysis.single_file_exclusion(self.file_processor, path_obj)
         if exclusion_reason is not None:
             _project_analysis.add_exclusion_warning(result, path_obj, exclusion_reason)
-        else:
-            file_result = self.analyze_file(path_obj, config)
-            _project_analysis.record_file_result(result, path_obj, file_result)
-            result.analysis_time_ms = file_result.analysis_time_ms
+            return result
+        root = path_obj.parent.resolve()
+        file_path = root / path_obj.name
+        result.root_path = root
+        _forget_project_modules(root)
+        with _profile_scope(config), _silence_astroid_warnings(), _project_on_sys_path(root):
+            self._cache_session = _open_cache_session(self, [file_path], result)
+            try:
+                file_result = self._single_file_result(file_path, config)
+            finally:
+                self._cache_session = None
+        _project_analysis.record_file_result(result, file_path, file_result)
+        result.analysis_time_ms = file_result.analysis_time_ms
         return result
+
+    def _single_file_result(self, file_path: Path, config: dict[str, Any]) -> FileAnalysisResult:
+        """Resultado del archivo suelto: de la caché si está, o analizándolo (y guardándolo)."""
+        session = self._cache_session
+        cached = session.cached(file_path) if session is not None else None
+        if cached is not None:
+            return cached
+        file_result = self.analyze_file(file_path, config)
+        self._store_in_cache(file_path, file_result)
+        return file_result
 
 
 def _open_cache_session(
@@ -697,35 +791,245 @@ def _open_cache_session(
         return None
 
 
+_SITE_PACKAGE_DIRS = tuple(
+    {sysconfig.get_path(name) for name in ("purelib", "platlib") if sysconfig.get_path(name)}
+)
+
+
+def _import_roots(project_root: Path) -> list[str]:
+    """Entradas de ``sys.path`` con las que se importan los módulos del proyecto.
+
+    Si ``project_root`` es un paquete (tiene ``__init__.py``), sus módulos se importan
+    desde el directorio padre del paquete de más alto nivel (``from flask.typing ...``);
+    nunca se añade el interior del paquete a ``sys.path``, porque submódulos como
+    ``flask/typing.py`` o ``flask/logging.py`` sombrearían la biblioteca estándar y
+    romperían tanto la inferencia como el arranque de procesos ``spawn``.
+    """
+    root = project_root.resolve()
+    top_package = root
+    while (top_package / "__init__.py").is_file() and top_package.parent != top_package:
+        top_package = top_package.parent
+    return [str(top_package)]
+
+
+def _sys_path_insert_index() -> int:
+    """Posición en ``sys.path`` tras la biblioteca estándar y antes de ``site-packages``.
+
+    Así los paquetes del proyecto tienen prioridad sobre copias instaladas en
+    ``site-packages`` (p. ej. analizar ``click`` o ``pypex``), mientras que un archivo
+    suelto llamado ``typing.py`` o ``logging.py`` nunca sombrea la biblioteca estándar.
+    """
+    for index, entry in enumerate(sys.path):
+        if any(entry.startswith(site) for site in _SITE_PACKAGE_DIRS) or (
+            "site-packages" in entry or "dist-packages" in entry
+        ):
+            return index
+    return len(sys.path)
+
+
+def _add_import_roots(project_root: Path) -> list[str]:
+    """Añade a ``sys.path`` (tras stdlib, antes de ``site-packages``) las raíces que falten.
+
+    Returns:
+        Las entradas añadidas (para quitarlas después).
+    """
+    added = [entry for entry in _import_roots(project_root) if entry not in sys.path]
+    if added:
+        insert_at = _sys_path_insert_index()
+        sys.path[insert_at:insert_at] = added
+    return added
+
+
+@contextmanager
+def _silence_astroid_warnings() -> Iterator[None]:
+    """Silencia los ``UserWarning`` internos de Astroid (p. ej. transformaciones en AST profundos)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=UserWarning, module=r"^astroid\b")
+        yield
+
+
+_ORIGINAL_ASTROID_FILE_FROM_MODULE_NAME: Any = None
+_ASTROID_PROJECT_ROOTS: tuple[str, ...] = ()
+
+
+def _astroid_file_from_module_name_project_first(
+    self: Any, modname: str, contextfile: str | None
+) -> Any:
+    """Resuelve módulos del proyecto antes que la stdlib/site-packages solo para Astroid."""
+    roots = _ASTROID_PROJECT_ROOTS
+    if roots:
+        key = (modname, contextfile)
+        if key not in self._mod_file_cache:
+            parts = modname.split(".")
+            if parts and parts[0] and parts[0] not in sys.builtin_module_names:
+                file_info_from_modpath = importlib.import_module(
+                    "astroid.modutils"
+                ).file_info_from_modpath
+
+                try:
+                    spec = file_info_from_modpath(parts, path=roots, context_file=contextfile)
+                except ImportError:
+                    spec = None
+                if spec is not None:
+                    self._mod_file_cache[key] = spec
+                    return spec
+    return _ORIGINAL_ASTROID_FILE_FROM_MODULE_NAME(self, modname, contextfile)
+
+
+def _install_astroid_project_resolver(import_roots: list[str]) -> tuple[str, ...]:
+    """Activa la resolución estática de Astroid priorizando ``import_roots``.
+
+    Solo afecta a ``AstroidManager.file_from_module_name`` (nunca altera el orden
+    stdlib-primero de ``sys.path`` en Python, por lo que ``spawn`` y los imports en
+    tiempo de ejecución siguen intactos). Devuelve las raíces activas anteriores.
+    """
+    global _ORIGINAL_ASTROID_FILE_FROM_MODULE_NAME, _ASTROID_PROJECT_ROOTS
+    astroid_manager_cls = importlib.import_module("astroid.manager").AstroidManager
+
+    if _ORIGINAL_ASTROID_FILE_FROM_MODULE_NAME is None:
+        _ORIGINAL_ASTROID_FILE_FROM_MODULE_NAME = astroid_manager_cls.file_from_module_name
+        astroid_manager_cls.file_from_module_name = _astroid_file_from_module_name_project_first
+    previous = _ASTROID_PROJECT_ROOTS
+    _ASTROID_PROJECT_ROOTS = tuple(import_roots)
+    astroid.MANAGER._mod_file_cache.clear()
+    _clear_astroid_spec_caches()
+    return previous
+
+
 @contextmanager
 def _project_on_sys_path(project_root: Path) -> Iterator[None]:
-    """Añade ``project_root`` a ``sys.path`` temporalmente para la inferencia de Astroid."""
-    root_str = str(project_root.resolve())
-    inserted = root_str not in sys.path
-    if inserted:
-        sys.path.insert(0, root_str)
+    """Añade temporalmente las raíces de importación del proyecto a ``sys.path`` y Astroid.
+
+    Ver ``_import_roots``: con un paquete como raíz también se añade su directorio
+    padre, para que la inferencia de Astroid resuelva ``from mypkg.x import Y``.
+    """
+    global _ASTROID_PROJECT_ROOTS
+    import_roots = _import_roots(project_root)
+    added = _add_import_roots(project_root)
+    previous_roots = _install_astroid_project_resolver(import_roots)
     try:
         yield
     finally:
-        if inserted:
+        _ASTROID_PROJECT_ROOTS = previous_roots
+        astroid.MANAGER._mod_file_cache.clear()
+        for entry in added:
             with suppress(ValueError):
-                sys.path.remove(root_str)
+                sys.path.remove(entry)
+        _clear_astroid_spec_caches()
 
 
-def _forget_project_modules() -> None:
-    """Quita de la caché global de Astroid los módulos de código de usuario.
+def _clear_astroid_spec_caches() -> None:
+    """Limpia las cachés de resolución de specs de Astroid tras cambiar ``sys.path``."""
+    with suppress(Exception):
+        spec = importlib.import_module("astroid.interpreter._import.spec")
+        spec._find_spec.cache_clear()
+        for finder in spec._SPEC_FINDERS:
+            finder.find_module.cache_clear()
 
-    Astroid guarda por nombre los módulos que carga al inferir. Si se conservaran, un
-    módulo homónimo de un análisis anterior en el mismo proceso (p. ej. ``pkg.base`` de
-    otro proyecto) se usaría en la inferencia y el resultado dependería de lo analizado
-    antes; así coincide además con el análisis en paralelo, cuyos procesos empiezan con
-    la caché vacía. La biblioteca estándar y los paquetes instalados se conservan.
+
+def _clear_astroid_inference_caches() -> None:
+    """Limpia las cachés de inferencia y búsqueda de atributos de Astroid."""
+    with suppress(Exception):
+        importlib.import_module("astroid.context")._invalidate_cache()
+        importlib.import_module("astroid.inference_tip").clear_inference_tip_cache()
+        importlib.import_module("astroid.nodes._base_nodes").LookupMixIn.lookup.cache_clear()
+        importlib.import_module(
+            "astroid.interpreter.objectmodel"
+        ).ObjectModel.attributes.cache_clear()
+        importlib.import_module(
+            "astroid.nodes.scoped_nodes"
+        ).ClassDef._metaclass_lookup_attribute.cache_clear()
+
+
+def _scrub_scope_mapping(mapping: dict[str, list[Any]], owner: Any) -> bool:
+    """Quita entradas inyectadas por módulos de usuario en ``mapping``; True si cambió."""
+    mutated = False
+    for key, values in list(mapping.items()):
+        cleaned = [
+            value for value in values if not (hasattr(value, "root") and value.root() is not owner)
+        ]
+        if len(cleaned) != len(values):
+            mutated = True
+            if cleaned:
+                mapping[key] = cleaned
+            else:
+                del mapping[key]
+    return mutated
+
+
+def _scrub_module_scopes(mod: Any) -> bool:
+    """Limpia monkeypatches de usuario en ``mod`` y sus clases; True si hubo mutación."""
+    mutated = False
+    scopes = [mod]
+    if hasattr(mod, "nodes_of_class"):
+        scopes.extend(mod.nodes_of_class(astroid.nodes.ClassDef))
+    for scope in scopes:
+        for attr in ("locals", "instance_attrs"):
+            mapping = getattr(scope, attr, None)
+            if isinstance(mapping, dict) and _scrub_scope_mapping(mapping, mod):
+                mutated = True
+    return mutated
+
+
+def _scrub_foreign_astroid_attrs() -> None:
+    """Elimina de los módulos de biblioteca en caché los monkeypatches de código de usuario.
+
+    Cuando Astroid parsea asignaciones como ``sys.stdout = ...`` o subclases que
+    modifican atributos de clases estándar (p. ej. ``_io.TextIOWrapper``), muta
+    directamente los nodos en ``astroid_cache``. Evictar los módulos de biblioteca
+    mutados y limpiar las cachés de inferencia entre archivos garantiza que el
+    análisis sea independiente del orden de parseo (``--jobs 1``, ``--jobs N`` y
+    ``--cache-dir`` dan resultados idénticos).
     """
     manager = astroid.MANAGER
+    dirty_mods = [
+        name
+        for name, mod in list(manager.astroid_cache.items())
+        if _scrub_module_scopes(mod) and name != "builtins"
+    ]
+    for name in dirty_mods:
+        manager.astroid_cache.pop(name, None)
+    _clear_astroid_inference_caches()
+
+
+def _project_top_level_names(project_root: Path | None) -> set[str]:
+    """Nombres de paquetes/módulos de primer nivel del proyecto (para evictar homónimos de site-packages)."""
+    if project_root is None:
+        return set()
+    root = project_root.resolve()
+    if (root / "__init__.py").is_file():
+        top = root
+        while (top.parent / "__init__.py").is_file() and top.parent != top:
+            top = top.parent
+        return {top.name}
+    names: set[str] = set()
+    with suppress(OSError):
+        for entry in root.iterdir():
+            if entry.is_dir() and (entry / "__init__.py").is_file():
+                names.add(entry.name)
+            elif entry.is_file() and entry.suffix == ".py" and entry.stem != "__init__":
+                names.add(entry.stem)
+    return names
+
+
+def _forget_project_modules(project_root: Path | None = None) -> None:
+    """Quita de la caché global de Astroid los módulos de código de usuario y sus efectos.
+
+    Astroid guarda por nombre los módulos que carga al inferir y añade en los módulos
+    de biblioteca las asignaciones a sus atributos (p. ej. ``sys.stdout = ...``).
+    Además, si el proyecto analizado define un paquete homónimo de uno instalado en
+    ``site-packages`` (p. ej. analizar ``click`` o ``pypex``), también se evicta su
+    copia instalada para que Astroid cargue siempre la del proyecto.
+    """
+    manager = astroid.MANAGER
+    shadowed = _project_top_level_names(project_root)
     for name, module in list(manager.astroid_cache.items()):
-        if not _is_library_module(module):
+        top = name.split(".", 1)[0]
+        if not _is_library_module(module) or top in shadowed:
             del manager.astroid_cache[name]
     manager._mod_file_cache.clear()
+    _clear_astroid_spec_caches()
+    _scrub_foreign_astroid_attrs()
 
 
 def _is_library_module(module: Any) -> bool:
@@ -744,7 +1048,15 @@ def _shows_progress_bar(project_config: dict[str, Any]) -> bool:
 
 @dataclasses.dataclass
 class _WorkerSetup:
-    """Lo que necesita cada proceso para analizar archivos igual que este proceso."""
+    """Lo que necesita cada proceso para analizar archivos igual que este proceso.
+
+    Attributes:
+        config: Configuración global (umbrales personalizados incluidos).
+        threshold_profile: Perfil activo de ``ThresholdConfig`` en este proceso.
+        registry_metrics: Métricas registradas en este proceso, en orden (también las
+            opcionales o propias registradas en tiempo de ejecución): el proceso las
+            registra igual para que el resultado no dependa del número de procesos.
+    """
 
     workers: int
     parser: IASTParser
@@ -752,10 +1064,13 @@ class _WorkerSetup:
     specific_metrics: list[IMetric] | None
     config: dict[str, Any]
     project_root: Path
+    threshold_profile: str = "normal"
+    registry_metrics: list[IMetric] | None = None
 
 
-# Salida de un proceso: resultado del archivo y su entidad de módulo sin nodos de Astroid
-_WorkerOutput = tuple[FileAnalysisResult, "_file_analysis.DetachedModule | None"]
+# Salida de un proceso: resultado del archivo y su entidad de módulo sin nodos de Astroid,
+# ya serializada (``_file_analysis.pack_module_entity``), o None
+_WorkerOutput = tuple[FileAnalysisResult, bytes | None]
 
 # Analizador de cada proceso (lo crea ``_init_worker`` al arrancar el proceso)
 _worker_analyzer: Analyzer | None = None
@@ -782,20 +1097,49 @@ def _submit_files(
     return iter(futures)
 
 
+def _registered_metric_instances() -> list[IMetric]:
+    """Métricas registradas en este proceso, en el orden del registro."""
+    from pypex.metrics import get_registry
+
+    return get_registry().get_all_metrics_instances()
+
+
+def _mirror_registry(metrics: list[IMetric] | None) -> None:
+    """Deja el registro de este proceso igual que el del proceso principal.
+
+    Un proceso nuevo (``spawn``) solo tiene las métricas por defecto: sin esto, las
+    registradas en tiempo de ejecución (opcionales como el índice de mantenibilidad o
+    propias) no se calcularían, o lo harían con otros umbrales.
+    """
+    if metrics is None:
+        return
+    from pypex.metrics import get_registry
+
+    registry = get_registry()
+    registry._metrics = {metric.name: metric for metric in metrics}
+
+
 def _init_worker(setup: _WorkerSetup) -> None:
-    """Prepara un proceso: misma configuración (umbrales, logging) y su analizador.
+    """Prepara un proceso: misma configuración, perfil, métricas y raíces de importación.
+
+    El proceso registra en consola (stderr) pero nunca abre el ``--log-file``: varios
+    ``FileHandler`` sobre el mismo archivo intercalarían líneas y en Windows fallarían
+    con ``PermissionError``. Solo el proceso principal escribe en él.
 
     Al terminar, el proceso congela el recolector de basura: así no recorre las cachés
     de Astroid al cerrar el intérprete (casi un segundo por proceso).
     """
     global _worker_analyzer
     atexit.register(gc.freeze)
-    root_str = str(setup.project_root.resolve())
-    if root_str not in sys.path:
-        sys.path.insert(0, root_str)
+    warnings.filterwarnings("ignore", category=UserWarning, module=r"^astroid\b")
+    _add_import_roots(setup.project_root)
+    _forget_project_modules(setup.project_root)
+    _install_astroid_project_resolver(_import_roots(setup.project_root))
     config = get_config()
     config.update_from_dict(setup.config)
-    configure_logging(log_file=config.get("log_file"))
+    get_threshold_config().set_active_profile(setup.threshold_profile)
+    _mirror_registry(setup.registry_metrics)
+    configure_logging(log_file=None)
     _worker_analyzer = Analyzer(setup.parser, setup.file_processor, setup.specific_metrics)
     _worker_analyzer._project_root = setup.project_root
 
@@ -805,7 +1149,7 @@ def _analyze_file_in_worker(file_path: Path, config: dict[str, Any]) -> _WorkerO
 
     Returns:
         El resultado del archivo y, si se analizó correctamente con Astroid, su entidad
-        de módulo sin nodos de Astroid (para las métricas de proyecto).
+        de módulo sin nodos de Astroid ya serializada (para las métricas de proyecto).
     """
     analyzer = _worker_analyzer
     if analyzer is None:
@@ -816,7 +1160,7 @@ def _analyze_file_in_worker(file_path: Path, config: dict[str, Any]) -> _WorkerO
     analyzer._module_cache = None
     if module_entity is None or not file_result.was_successful:
         return file_result, None
-    return file_result, _file_analysis.detach_module_entity(module_entity)
+    return file_result, _file_analysis.pack_module_entity(module_entity)
 
 
 def _worker_output(file_path: Path, future: Future[_WorkerOutput]) -> _WorkerOutput:

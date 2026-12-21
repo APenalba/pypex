@@ -17,7 +17,12 @@ así que la clave incluye:
   invalida solo ese archivo y los que lo importan.
 
 Las métricas de proyecto se guardan aparte, con una clave formada por las de todos los
-archivos: si ningún archivo cambia se reutilizan sin volver a parsear nada.
+archivos (ordenados: no depende del orden en que se recorre el directorio): si ningún
+archivo cambia se reutilizan sin volver a parsear nada. Solo se guardan si todos los
+archivos se analizaron con éxito y sin errores críticos.
+
+Las entradas son JSON estricto (RFC 8259): los floats no finitos (NaN, infinitos) se
+guardan como ``{"__pypex_nonfinite__": "nan"}`` y se recuperan al leer.
 """
 
 from __future__ import annotations
@@ -25,14 +30,16 @@ from __future__ import annotations
 import ast
 import contextlib
 import hashlib
+import importlib.machinery
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -52,7 +59,18 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # Versión del formato de las entradas: cambiarla invalida toda la caché anterior
-CACHE_FORMAT_VERSION = 1
+# (4: dependencias externas transitivas entre paquetes y huella de distribuciones instaladas)
+CACHE_FORMAT_VERSION = 4
+
+# Módulos de la biblioteca estándar: su código ya queda cubierto por ``sys.version``
+_STDLIB_MODULES = frozenset(sys.stdlib_module_names) | frozenset(sys.builtin_module_names)
+
+# Límite de archivos inspeccionados por clausura de import externo (si se supera, el
+# archivo no se cachea para nunca devolver resultados obsoletos silenciosamente)
+_MAX_EXTERNAL_FILES = 512
+
+# Clave con la que se codifica un float no finito (JSON estricto no admite NaN/Infinity)
+_NON_FINITE_KEY = "__pypex_nonfinite__"
 
 # Subdirectorio con las entradas: ``clear()`` solo borra este, nunca ``cache_dir`` entero
 _ENTRIES_DIR = "entries"
@@ -93,6 +111,19 @@ def _metric_identity(metric: IMetric) -> dict[str, Any]:
     }
 
 
+def _installed_packages_digest() -> str:
+    """Huella de las distribuciones instaladas (invalida la caché tras ``pip install -U``)."""
+    entries: list[tuple[str, str]] = []
+    try:
+        for dist in distributions():
+            name = (dist.metadata.get("Name") or "").lower()
+            if name:
+                entries.append((name, str(dist.version)))
+    except Exception:
+        return "unknown"
+    return _digest(json.dumps(sorted(set(entries))))
+
+
 def analysis_fingerprint(parser: object, metrics: Iterable[IMetric]) -> str:
     """Huella de todo lo que, además del código, determina el resultado de un archivo.
 
@@ -105,7 +136,10 @@ def analysis_fingerprint(parser: object, metrics: Iterable[IMetric]) -> str:
         "format": CACHE_FORMAT_VERSION,
         "pypex": __version__,
         "python": sys.version,
+        "prefix": sys.prefix,
+        "base_prefix": sys.base_prefix,
         "astroid": _package_version("astroid"),
+        "packages": _installed_packages_digest(),
         "parser": f"{parser_type.__module__}.{parser_type.__qualname__}",
         "metrics": [_metric_identity(metric) for metric in metrics],
     }
@@ -207,9 +241,24 @@ class _ProjectFile:
         return str(self.path), self.content_hash, sorted(self.names)
 
 
+def _logical_path(root: Path, path: Path) -> Path:
+    """Ruta absoluta de ``path`` sin resolver enlaces simbólicos si cuelga de ``root``.
+
+    Un ``.py`` que es un enlace simbólico dentro del proyecto se importa por su ruta
+    lógica (``pkg/alias.py`` -> ``pkg.alias``), no por la de su destino, que puede
+    estar fuera de la raíz. Si la ruta lógica no cuelga de la raíz se resuelve.
+    """
+    logical = Path(os.path.abspath(path))
+    try:
+        logical.relative_to(root)
+    except ValueError:
+        return path.resolve()
+    return logical
+
+
 def _read_project_file(root: Path, path: Path) -> _ProjectFile:
     """Lee ``path`` y extrae sus imports; un archivo ilegible tiene hash propio."""
-    names = _module_names(root, path.resolve())
+    names = _module_names(root, _logical_path(root, path))
     try:
         source = path.read_bytes()
     except OSError as e:
@@ -218,16 +267,80 @@ def _read_project_file(root: Path, path: Path) -> _ProjectFile:
     return _ProjectFile(path, _digest(source), names, imports)
 
 
+def _import_roots_for_root(root: Path) -> tuple[str, ...]:
+    """Raíz desde la que se importan los módulos del proyecto (padre si ``root`` es paquete)."""
+    top = root.resolve()
+    while (top / "__init__.py").is_file() and top.parent != top:
+        top = top.parent
+    return (str(top),)
+
+
+def _find_spec_file(parts: list[str], search_path: list[str]) -> Path | None:
+    """Busca ``parts`` en ``search_path`` usando ``PathFinder`` sin ejecutar código."""
+    try:
+        spec = importlib.machinery.PathFinder.find_spec(parts[0], search_path)
+    except Exception:
+        return None
+    if spec is None:
+        return None
+    if len(parts) == 1:
+        origin = spec.origin
+        if isinstance(origin, str) and origin.endswith(".py"):
+            path = Path(origin)
+            return path if path.is_file() else None
+        return None
+    for loc in spec.submodule_search_locations or ():
+        sub = Path(loc).joinpath(*parts[1:])
+        for candidate in (sub.with_suffix(".py"), sub / "__init__.py"):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _find_external_file(
+    dotted: str,
+    import_roots: tuple[str, ...] = (),
+    spec_cache: dict[str, Path | None] | None = None,
+) -> Path | None:
+    """Localiza en disco un módulo externo sin ejecutar código (``PathFinder``).
+
+    Prioriza ``import_roots`` (p. ej. hermanos al analizar un archivo suelto o un
+    subpaquete, incluso si el paquete comparte nombre con la stdlib) y luego ``sys.path``
+    para dependencias externas no-stdlib.
+    """
+    if spec_cache is not None and dotted in spec_cache:
+        return spec_cache[dotted]
+    parts = dotted.split(".")
+    root_name = parts[0]
+    found: Path | None = None
+    if root_name:
+        if import_roots:
+            found = _find_spec_file(parts, list(import_roots))
+        if found is None and root_name not in _STDLIB_MODULES:
+            found = _find_spec_file(parts, sys.path)
+    if spec_cache is not None:
+        spec_cache[dotted] = found
+    return found
+
+
+_ExternalFileInfo = tuple[str, tuple[tuple[Path, str], ...]]
+
+
 class ProjectDependencies:
-    """Archivos del proyecto de los que depende el resultado de cada archivo.
+    """Archivos del proyecto (y externos no-stdlib) de los que depende cada archivo.
 
     Un import se resuelve de forma conservadora contra todos los archivos del proyecto
     cuyo nombre de módulo coincide con él por sufijo (sobran dependencias, nunca
     faltan): así el análisis desde cualquier raíz (un paquete, ``src/``...) las halla.
+    Los imports externos (o hermanos fuera del conjunto analizado) se resuelven en disco
+    sin ejecutarlos para invalidar la caché cuando cambia una librería o módulo vecino.
     """
 
-    def __init__(self, root: Path, python_files: list[Path]):
-        self._files = [_read_project_file(root, path) for path in python_files]
+    def __init__(self, root: Path | str, python_files: list[Path]):
+        self._root = Path(root).resolve()
+        self._project_files: set[Path] = {path.resolve() for path in python_files}
+        self._import_roots = _import_roots_for_root(self._root)
+        self._files = [_read_project_file(self._root, path) for path in python_files]
         self._by_name: dict[str, set[int]] = {}
         self._by_suffix: dict[str, set[int]] = {}
         for index, project_file in enumerate(self._files):
@@ -236,6 +349,10 @@ class ProjectDependencies:
                 for suffix in _suffixes(name):
                     self._by_suffix.setdefault(suffix, set()).add(index)
         self._edges = [self._resolve(project_file.imports) for project_file in self._files]
+        self._ext_mod_cache: dict[str, list[tuple[str, str]] | None] = {}
+        self._ext_spec_cache: dict[str, Path | None] = {}
+        self._ext_file_info: dict[tuple[Path, str], _ExternalFileInfo | None] = {}
+        self._ext_file_hashes: dict[Path, str] = {}
 
     def _resolve(self, imports: set[str]) -> set[int]:
         """Índices de los archivos que pueden corresponder a los módulos ``imports``."""
@@ -245,6 +362,80 @@ class ProjectDependencies:
             for suffix in _suffixes(imported):
                 matches |= self._by_name.get(suffix, set())
         return matches
+
+    def _read_external_file_info(self, path: Path, mod_name: str) -> _ExternalFileInfo | None:
+        """Lee, hashea y extrae los imports externos de ``path`` una sola vez por sesión."""
+        resolved = path.resolve()
+        key = (resolved, mod_name)
+        if key in self._ext_file_info:
+            return self._ext_file_info[key]
+        try:
+            source = resolved.read_bytes()
+        except OSError:
+            self._ext_file_info[key] = None
+            return None
+        digest = self._ext_file_hashes.get(resolved)
+        if digest is None:
+            digest = _digest(source)
+            self._ext_file_hashes[resolved] = digest
+        sub_imports = _imported_modules(source, {mod_name}, path.name == "__init__.py")
+        targets = tuple(
+            (sub_file, target)
+            for target in sorted(sub_imports)
+            if (sub_file := _find_external_file(target, self._import_roots, self._ext_spec_cache))
+            is not None
+        )
+        info: _ExternalFileInfo = (digest, targets)
+        self._ext_file_info[key] = info
+        return info
+
+    def _external_module_identities(self, dotted: str) -> list[tuple[str, str]] | None:
+        """Hashes de los archivos ``.py`` externos alcanzados transitivamente desde ``dotted``.
+
+        Devuelve ``None`` si la clausura supera ``_MAX_EXTERNAL_FILES`` con archivos aún
+        pendientes, indicando que el archivo no debe cachearse para evitar datos obsoletos.
+        """
+        entry_file = _find_external_file(dotted, self._import_roots, self._ext_spec_cache)
+        if entry_file is None or entry_file.resolve() in self._project_files:
+            return []
+
+        visited: set[Path] = set()
+        pending: list[tuple[Path, str]] = [(entry_file, dotted)]
+        identities: list[tuple[str, str]] = []
+
+        while pending:
+            path, mod_name = pending.pop()
+            resolved = path.resolve()
+            if resolved in visited or resolved in self._project_files:
+                continue
+            if len(visited) >= _MAX_EXTERNAL_FILES:
+                return None
+            visited.add(resolved)
+            info = self._read_external_file_info(path, mod_name)
+            if info is None:
+                continue
+            digest, targets = info
+            identities.append((str(resolved), digest))
+            for sub_file, target in targets:
+                sub_resolved = sub_file.resolve()
+                if sub_resolved not in visited and sub_resolved not in self._project_files:
+                    pending.append((sub_file, target))
+        return identities
+
+    def _external_identities(self, imports: set[str]) -> list[tuple[str, str]] | None:
+        """Hashes de las dependencias externas referenciadas por ``imports`` (o None si truncado)."""
+        seen: dict[str, str] = {}
+        for imported in sorted(imports):
+            if imported in self._by_suffix or imported in self._by_name:
+                continue
+            if imported not in self._ext_mod_cache:
+                self._ext_mod_cache[imported] = self._external_module_identities(imported)
+            cached = self._ext_mod_cache[imported]
+            if cached is None:
+                return None
+            for path_str, digest in cached:
+                seen[path_str] = digest
+        return sorted(seen.items())
 
     def _closure(self, start: int) -> set[int]:
         """``start`` y todos los archivos a los que llega por imports."""
@@ -256,11 +447,20 @@ class ProjectDependencies:
                 pending.append(target)
         return reached
 
-    def digests(self) -> Iterator[tuple[Path, str]]:
-        """Cada archivo con el hash de su identidad y la de sus dependencias."""
+    def digests(self) -> Iterator[tuple[Path, str | None]]:
+        """Cada archivo con el hash de su identidad y la de sus dependencias (None si no cacheable)."""
         for index, project_file in enumerate(self._files):
-            closure = sorted(self._files[i].identity() for i in self._closure(index))
-            yield project_file.path, _digest(json.dumps(closure))
+            closure_indices = self._closure(index)
+            closure = sorted(self._files[i].identity() for i in closure_indices)
+            all_imports: set[str] = set()
+            for i in closure_indices:
+                all_imports |= self._files[i].imports
+            external = self._external_identities(all_imports)
+            if external is None:
+                yield project_file.path, None
+                continue
+            payload = {"files": closure, "external": external} if external else closure
+            yield project_file.path, _digest(json.dumps(payload))
 
 
 # --- Serialización ---------------------------------------------------------------------
@@ -276,13 +476,52 @@ def _error_to_json(error: AnalysisError) -> dict[str, Any]:
     }
 
 
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} debe ser str")
+    return value
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{field_name} debe ser int")
+    return value
+
+
+def _require_number(value: Any, field_name: str) -> float:
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        raise TypeError(f"{field_name} debe ser numérico")
+    return float(value)
+
+
+def _require_list(value: Any, field_name: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise TypeError(f"{field_name} debe ser list")
+    return value
+
+
+def _require_dict(value: Any, field_name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError(f"{field_name} debe ser dict")
+    return value
+
+
 def _error_from_json(data: dict[str, Any]) -> AnalysisError:
+    obj = _require_dict(data, "error")
+    file_path = obj["file_path"]
+    if file_path is not None and not isinstance(file_path, str):
+        raise TypeError("file_path debe ser str o None")
+    line_number = obj["line_number"]
+    if line_number is not None and (
+        not isinstance(line_number, int) or isinstance(line_number, bool)
+    ):
+        raise TypeError("line_number debe ser int o None")
     return AnalysisError(
-        message=data["message"],
-        severity=ErrorSeverity(data["severity"]),
-        component=data["component"],
-        file_path=data["file_path"],
-        line_number=data["line_number"],
+        message=_require_str(obj["message"], "message"),
+        severity=ErrorSeverity(_require_str(obj["severity"], "severity")),
+        component=_require_str(obj["component"], "component"),
+        file_path=file_path,
+        line_number=line_number,
     )
 
 
@@ -301,12 +540,13 @@ def _metrics_to_json(metrics: MetricsResult | None) -> dict[str, Any] | None:
 def _metrics_from_json(data: dict[str, Any] | None) -> MetricsResult | None:
     if data is None:
         return None
+    obj = _require_dict(data, "metrics")
     return MetricsResult(
-        entity_name=data["entity_name"],
-        entity_type=data["entity_type"],
-        metrics=data["metrics"],
-        errors=[_error_from_json(error) for error in data["errors"]],
-        metadata=data["metadata"],
+        entity_name=_require_str(obj["entity_name"], "entity_name"),
+        entity_type=_require_str(obj["entity_type"], "entity_type"),
+        metrics=_require_dict(obj["metrics"], "metrics"),
+        errors=[_error_from_json(error) for error in _require_list(obj["errors"], "errors")],
+        metadata=_require_dict(obj["metadata"], "metadata"),
     )
 
 
@@ -321,24 +561,38 @@ def _entity_to_json(entity: EntityAnalysisResult) -> dict[str, Any]:
 
 
 def _entity_from_json(data: dict[str, Any]) -> EntityAnalysisResult:
-    metrics = _metrics_from_json(data["metrics"])
+    obj = _require_dict(data, "entity")
+    metrics = _metrics_from_json(obj["metrics"])
     if metrics is None:
         raise ValueError("entidad sin métricas")
     return EntityAnalysisResult(
-        name=data["name"],
-        entity_type=data["entity_type"],
+        name=_require_str(obj["name"], "name"),
+        entity_type=_require_str(obj["entity_type"], "entity_type"),
         metrics=metrics,
-        children=[_entity_from_json(child) for child in data["children"]],
-        source_info=data["source_info"],
+        children=[_entity_from_json(child) for child in _require_list(obj["children"], "children")],
+        source_info=_require_dict(obj["source_info"], "source_info"),
     )
 
 
-def _project_entry_to_json(metrics: MetricsResult | None) -> dict[str, Any]:
-    return {"project_metrics": _metrics_to_json(metrics)}
+_ProjectBundle = tuple[MetricsResult | None, dict[str, dict[str, float]]]
 
 
-def _project_entry_from_json(data: dict[str, Any]) -> MetricsResult | None:
-    return _metrics_from_json(data["project_metrics"])
+def _project_entry_to_json(bundle: _ProjectBundle) -> dict[str, Any]:
+    metrics, module_coupling = bundle
+    entry: dict[str, Any] = {"project_metrics": _metrics_to_json(metrics)}
+    if module_coupling:
+        entry["module_coupling"] = module_coupling
+    return entry
+
+
+def _project_entry_from_json(data: dict[str, Any]) -> _ProjectBundle:
+    raw_coupling = data.get("module_coupling")
+    coupling: dict[str, dict[str, float]] = {}
+    if isinstance(raw_coupling, dict):
+        for file_key, values in raw_coupling.items():
+            if isinstance(file_key, str) and isinstance(values, dict):
+                coupling[file_key] = {str(k): float(v) for k, v in values.items()}
+    return _metrics_from_json(data["project_metrics"]), coupling
 
 
 def file_result_to_json(result: FileAnalysisResult) -> dict[str, Any]:
@@ -358,38 +612,73 @@ def file_result_to_json(result: FileAnalysisResult) -> dict[str, Any]:
 
 
 def file_result_from_json(data: dict[str, Any]) -> FileAnalysisResult:
-    """Inversa de ``file_result_to_json``; lanza ``KeyError``/``ValueError``/... si no encaja."""
+    """Inversa de ``file_result_to_json``; lanza ``KeyError``/``TypeError``/``ValueError`` si no encaja."""
+    obj = _require_dict(data, "file_result")
+    basic_ast = obj["basic_ast_data"]
+    if basic_ast is not None and not isinstance(basic_ast, dict):
+        raise TypeError("basic_ast_data debe ser dict o None")
     return FileAnalysisResult(
-        file_path=Path(data["file_path"]),
-        module_name=data["module_name"],
-        file_size=data["file_size"],
-        line_count=data["line_count"],
-        module_metrics=_metrics_from_json(data["module_metrics"]),
-        entities=[_entity_from_json(entity) for entity in data["entities"]],
-        analysis_time_ms=data["analysis_time_ms"],
-        errors=[_error_from_json(error) for error in data["errors"]],
-        warnings=[_error_from_json(error) for error in data["warnings"]],
-        basic_ast_data=data["basic_ast_data"],
+        file_path=Path(_require_str(obj["file_path"], "file_path")),
+        module_name=_require_str(obj["module_name"], "module_name"),
+        file_size=_require_int(obj["file_size"], "file_size"),
+        line_count=_require_int(obj["line_count"], "line_count"),
+        module_metrics=_metrics_from_json(obj["module_metrics"]),
+        entities=[
+            _entity_from_json(entity) for entity in _require_list(obj["entities"], "entities")
+        ],
+        analysis_time_ms=_require_number(obj["analysis_time_ms"], "analysis_time_ms"),
+        errors=[_error_from_json(error) for error in _require_list(obj["errors"], "errors")],
+        warnings=[_error_from_json(error) for error in _require_list(obj["warnings"], "warnings")],
+        basic_ast_data=basic_ast,
     )
+
+
+def _encode_non_finite(data: Any) -> Any:
+    """``data`` con cada float no finito como ``{_NON_FINITE_KEY: "nan"|"inf"|"-inf"}``.
+
+    Recorre diccionarios, listas y tuplas conservando el tipo del contenedor (una
+    tupla sigue siendo tupla: así la comprobación de ida y vuelta la detecta).
+    """
+    if isinstance(data, float) and not math.isfinite(data):
+        return {_NON_FINITE_KEY: repr(data)}
+    if isinstance(data, dict):
+        return {key: _encode_non_finite(value) for key, value in data.items()}
+    if isinstance(data, list | tuple):
+        return type(data)(_encode_non_finite(value) for value in data)
+    return data
+
+
+def _decode_non_finite(data: Any) -> Any:
+    """Inversa de ``_encode_non_finite`` sobre datos leídos de JSON."""
+    if isinstance(data, dict):
+        if len(data) == 1 and isinstance(data.get(_NON_FINITE_KEY), str):
+            return float(data[_NON_FINITE_KEY])
+        return {key: _decode_non_finite(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [_decode_non_finite(value) for value in data]
+    return data
 
 
 def _entry_text(
     key: str, value: Any, encode: Callable[[Any], Any], decode: Callable[[Any], Any]
 ) -> str | None:
-    """Texto JSON de la entrada de ``value`` si al leerla se recupera el mismo valor.
+    """Texto JSON estricto de la entrada de ``value`` si al leerla se recupera lo mismo.
 
-    Evita guardar algo que no sobreviva intacto a JSON (conjuntos, tuplas, claves no
-    textuales, NaN...): ese resultado simplemente no se cachea.
+    Los floats no finitos se codifican (``_encode_non_finite``) y el JSON se genera con
+    ``allow_nan=False``. Lo que no sobreviva intacto a JSON (conjuntos, tuplas, claves
+    no textuales...) simplemente no se cachea. La comparación se hace sobre los datos
+    codificados, donde NaN es comparable consigo mismo.
     """
-    entry = {"format": CACHE_FORMAT_VERSION, "key": key, "data": None}
+    entry: dict[str, Any] = {"format": CACHE_FORMAT_VERSION, "key": key, "data": None}
     try:
-        entry["data"] = encode(value)
-        text = json.dumps(entry, ensure_ascii=False)
-        restored = decode(json.loads(text)["data"])
+        entry["data"] = _encode_non_finite(encode(value))
+        text = json.dumps(entry, ensure_ascii=False, allow_nan=False)
+        restored = decode(_decode_non_finite(json.loads(text)["data"]))
+        same = _encode_non_finite(encode(restored)) == entry["data"]
     except (TypeError, ValueError, KeyError, RecursionError) as e:
         logger.debug(f"Resultado no representable en la caché ({e}); no se guarda")
         return None
-    return text if restored == value else None
+    return text if same else None
 
 
 # --- Almacén ---------------------------------------------------------------------------
@@ -431,7 +720,7 @@ class AnalysisCache:
             return None
         valid = isinstance(entry, dict) and entry.get("key") == key
         valid = valid and entry.get("format") == CACHE_FORMAT_VERSION
-        return entry.get("data") if valid else None
+        return _decode_non_finite(entry.get("data")) if valid else None
 
     def _write(self, kind: str, key: str, text: str) -> None:
         """Escribe la entrada de forma atómica; un error de E/S solo se registra."""
@@ -464,17 +753,31 @@ class AnalysisCache:
             self._write("files", key, text)
         return text is not None
 
-    def get_project_metrics(self, key: str) -> tuple[bool, MetricsResult | None]:
-        """``(encontrado, métricas)`` de proyecto guardadas con ``key``."""
+    def get_project_bundle(
+        self, key: str
+    ) -> tuple[bool, MetricsResult | None, dict[str, dict[str, float]]]:
+        """``(encontrado, métricas de proyecto, advanced_coupling por módulo)``."""
         data = self._read("projects", key)
         try:
-            return True, _project_entry_from_json(data)
+            metrics, coupling = _project_entry_from_json(data)
+            return True, metrics, coupling
         except (KeyError, TypeError, ValueError, AttributeError):
-            return False, None
+            return False, None, {}
 
-    def put_project_metrics(self, key: str, metrics: MetricsResult | None) -> None:
-        """Guarda las métricas de proyecto (``None``: el proyecto no tiene)."""
-        text = _entry_text(key, metrics, _project_entry_to_json, _project_entry_from_json)
+    def get_project_metrics(self, key: str) -> tuple[bool, MetricsResult | None]:
+        """``(encontrado, métricas)`` de proyecto guardadas con ``key``."""
+        found, metrics, _ = self.get_project_bundle(key)
+        return found, metrics
+
+    def put_project_metrics(
+        self,
+        key: str,
+        metrics: MetricsResult | None,
+        module_coupling: dict[str, dict[str, float]] | None = None,
+    ) -> None:
+        """Guarda las métricas de proyecto y, opcionalmente, el acoplamiento por módulo."""
+        bundle: _ProjectBundle = (metrics, dict(module_coupling or {}))
+        text = _entry_text(key, bundle, _project_entry_to_json, _project_entry_from_json)
         if text is not None:
             self._write("projects", key, text)
 
@@ -489,16 +792,21 @@ class AnalysisCache:
     ) -> ProjectCacheSession:
         """Sesión con las claves de los archivos del proyecto de ``result``."""
         root = result.root_path
-        file_keys = {
-            path: _digest(fingerprint, str(path), str(root), dependencies)
-            for path, dependencies in ProjectDependencies(root, python_files).digests()
-        }
-        project_key = _digest(
-            fingerprint,
-            result.project_name,
-            str(root),
-            json.dumps([(str(path), file_keys[path]) for path in python_files]),
-        )
+        file_keys: dict[Path, str] = {}
+        all_cacheable = True
+        for path, dependencies in ProjectDependencies(root, python_files).digests():
+            if dependencies is None:
+                all_cacheable = False
+            else:
+                file_keys[path] = _digest(fingerprint, str(path), str(root), dependencies)
+        if all_cacheable:
+            # Ordenadas: la clave no depende del orden en que se recorren los archivos
+            file_entries = sorted((str(path), file_keys[path]) for path in python_files)
+            project_key = _digest(
+                fingerprint, result.project_name, str(root), json.dumps(file_entries)
+            )
+        else:
+            project_key = ""
         return ProjectCacheSession(self, file_keys, project_key)
 
 
@@ -528,7 +836,9 @@ class ProjectCacheSession:
         self._file_keys = file_keys
         self._project_key = project_key
         self._lookups: dict[Path, FileAnalysisResult | None] = {}
-        self._project_entry: tuple[bool, MetricsResult | None] | None = None
+        self._project_entry: (
+            tuple[bool, MetricsResult | None, dict[str, dict[str, float]]] | None
+        ) = None
 
     def cached(self, path: Path) -> FileAnalysisResult | None:
         """Resultado en caché de ``path`` o ``None``."""
@@ -548,10 +858,16 @@ class ProjectCacheSession:
         if key and not critical:
             self._cache.put_file(key, result)
 
-    def _cached_project_metrics(self) -> tuple[bool, MetricsResult | None]:
-        """``(encontrado, métricas)`` de proyecto en caché (se lee una sola vez)."""
+    def _cached_project_metrics(
+        self,
+    ) -> tuple[bool, MetricsResult | None, dict[str, dict[str, float]]]:
+        """``(encontrado, métricas, module_coupling)`` de proyecto en caché."""
         if self._project_entry is None:
-            self._project_entry = self._cache.get_project_metrics(self._project_key)
+            self._project_entry = (
+                self._cache.get_project_bundle(self._project_key)
+                if self._project_key
+                else (False, None, {})
+            )
         return self._project_entry
 
     def has_project_metrics(self) -> bool:
@@ -559,13 +875,44 @@ class ProjectCacheSession:
         return self._cached_project_metrics()[0]
 
     def restore_project_metrics(self, result: ProjectAnalysisResult) -> bool:
-        """Copia en ``result`` las métricas de proyecto en caché; False si no hay."""
-        found, metrics = self._cached_project_metrics()
+        """Copia en ``result`` las métricas de proyecto y ``Ca`` por módulo en caché."""
+        found, metrics, module_coupling = self._cached_project_metrics()
         if found:
             result.project_metrics = metrics
+            for file_key, coupling in module_coupling.items():
+                file_res = result.files.get(file_key)
+                if (
+                    file_res is not None
+                    and file_res.module_metrics is not None
+                    and "advanced_coupling" in file_res.module_metrics.metrics
+                ):
+                    file_res.module_metrics.metrics["advanced_coupling"] = dict(coupling)
         return found
 
-    def store_project_metrics(self, result: ProjectAnalysisResult) -> None:
-        """Guarda las métricas de proyecto si se calcularon sin errores."""
-        if not any(error.component == "project_metrics" for error in result.global_errors):
-            self._cache.put_project_metrics(self._project_key, result.project_metrics)
+    def store_project_metrics(self, result: ProjectAnalysisResult, complete: bool = True) -> bool:
+        """Guarda las métricas de proyecto si son fiables; devuelve si se guardaron.
+
+        No se guardan (pueden depender de fallos transitorios o estar incompletas) si
+        ``complete`` es False (alguna entidad de módulo no se pudo construir), si algún
+        archivo no se analizó con éxito, si hay algún error crítico o si el cálculo de
+        las métricas de proyecto falló.
+        """
+        reliable = (
+            bool(self._project_key)
+            and complete
+            and all(file_result.was_successful for file_result in result.files.values())
+            and not result.get_all_errors(ErrorSeverity.CRITICAL)
+            and not any(error.component == "project_metrics" for error in result.global_errors)
+        )
+        if reliable:
+            module_coupling: dict[str, dict[str, float]] = {}
+            for file_key, file_res in result.files.items():
+                if file_res.module_metrics is None:
+                    continue
+                adv = file_res.module_metrics.metrics.get("advanced_coupling")
+                if isinstance(adv, dict):
+                    module_coupling[file_key] = dict(adv)
+            self._cache.put_project_metrics(
+                self._project_key, result.project_metrics, module_coupling
+            )
+        return reliable

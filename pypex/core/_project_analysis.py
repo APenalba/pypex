@@ -129,6 +129,57 @@ def analyze_with_progress(
 # --- Métricas de proyecto --------------------------------------------------------------
 
 
+def _sync_project_module_coupling(
+    engine: MetricsEngine, result: ProjectAnalysisResult, module_entities: list[ModuleEntity]
+) -> None:
+    """Actualiza ``advanced_coupling`` de cada módulo con el ``Ca`` real del proyecto.
+
+    El cálculo aislado por archivo no conoce qué otros módulos lo importan (``ca = 0``);
+    una vez reunidos todos los módulos del proyecto se recalculan ``ca``, ``ce``,
+    ``instability`` y ``distance_main_sequence`` para que las métricas de cada archivo
+    coincidan con el resumen del proyecto.
+    """
+    if not module_entities:
+        return
+    try:
+        from pypex.metrics.coupling.advanced_coupling import (
+            AdvancedCouplingMetric,
+            _count_afferent_coupling,
+            _project_dependencies,
+        )
+
+        active_metrics = (
+            engine.specific_metrics
+            if engine.specific_metrics is not None
+            else engine.registry.get_all_metrics_instances()
+        )
+        if not any(isinstance(metric, AdvancedCouplingMetric) for metric in active_metrics):
+            return
+        dependencies = _project_dependencies(module_entities)
+        ca_counts = _count_afferent_coupling(dependencies)
+        by_path = {str(Path(path)): file_res for path, file_res in result.files.items()}
+        by_name = {
+            file_res.module_name: file_res
+            for file_res in result.files.values()
+            if file_res.module_name
+        }
+        for module in module_entities:
+            file_res = (
+                by_path.get(str(Path(module.path))) if module.path is not None else None
+            ) or by_name.get(module.name)
+            if file_res is None or file_res.module_metrics is None:
+                continue
+            if "advanced_coupling" not in file_res.module_metrics.metrics:
+                continue
+            file_res.module_metrics.metrics["advanced_coupling"] = (
+                AdvancedCouplingMetric._module_coupling(
+                    module, dependencies[module.name], ca_counts.get(module.name, 0)
+                )
+            )
+    except Exception as e:
+        logger.debug(f"No se pudo sincronizar Ca por módulo: {e}")
+
+
 def calculate_project_metrics(
     engine: MetricsEngine, result: ProjectAnalysisResult, module_entities: list[ModuleEntity]
 ) -> None:
@@ -143,6 +194,7 @@ def calculate_project_metrics(
             modules=module_entities,
         )
         result.project_metrics = engine.calculate_all_for_project(project_entity)
+        _sync_project_module_coupling(engine, result, module_entities)
     except Exception as e_proj_metrics:
         logger.error(f"Error al calcular métricas a nivel de proyecto: {e_proj_metrics}")
         result.global_errors.append(

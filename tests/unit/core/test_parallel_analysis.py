@@ -185,11 +185,14 @@ class TestWorkerFunctions:
         assert analyzer_module._worker_analyzer._project_root == worker
 
     def test_worker_returns_detached_module(self, worker):
-        file_result, detached = analyzer_module._analyze_file_in_worker(
+        file_result, payload = analyzer_module._analyze_file_in_worker(
             worker / "pkg" / "child.py", {}
         )
 
         assert file_result.was_successful
+        # La entidad viaja ya serializada (una sola vez) y se recupera intacta
+        assert isinstance(payload, bytes)
+        detached = _file_analysis.unpack_module_entity(payload)
         assert detached is not None and detached.module is not None
         assert detached.module.astroid_node is None
         assert all(entity.astroid_node is None for entity, _ in detached.node_refs)
@@ -202,7 +205,12 @@ class TestWorkerFunctions:
         assert detached is None
 
     def test_namespace_module_named_from_project_root(self, worker):
-        _, detached = analyzer_module._analyze_file_in_worker(worker / "ns" / "tools.py", {})
+        file_result, payload = analyzer_module._analyze_file_in_worker(
+            worker / "ns" / "tools.py", {}
+        )
+        detached = _file_analysis.unpack_module_entity(payload)
+        assert detached is not None
+        assert file_result.module_name == "ns.tools"
         attached = _file_analysis.attach_module_entity(
             ASTParser(), worker / "ns" / "tools.py", detached, worker
         )
@@ -272,10 +280,30 @@ class TestDetachAttach:
         module.astroid_node = None
         assert _file_analysis.detach_module_entity(module).module is None
 
-    def test_detach_unpicklable_entity(self, module_entity):
+    def test_pack_unpicklable_entity_returns_none(self, module_entity):
+        """Un dato no serializable no hace fallar al proceso: se reconstruye después."""
         _, module = module_entity
         module.module_level_constants = {"callback": lambda: None}
-        assert _file_analysis.detach_module_entity(module).module is None
+        assert _file_analysis.pack_module_entity(module) is None
+
+    def test_detach_does_not_pickle(self, module_entity, monkeypatch):
+        """``detach_module_entity`` solo separa los nodos: no serializa de prueba."""
+        _, module = module_entity
+        calls: list = []
+        monkeypatch.setattr(_file_analysis.pickle, "dumps", lambda *a, **k: calls.append(a))
+        assert _file_analysis.detach_module_entity(module).module is module
+        assert calls == []
+
+    def test_pack_and_unpack_roundtrip(self, module_entity):
+        _, module = module_entity
+        payload = _file_analysis.pack_module_entity(module)
+        detached = _file_analysis.unpack_module_entity(payload)
+        assert detached is not None and detached.module is not None
+        assert detached.module.name == module.name
+
+    @pytest.mark.parametrize("payload", [None, b"not a pickle", pickle.dumps({"x": 1})])
+    def test_unpack_invalid_payload_returns_none(self, payload):
+        assert _file_analysis.unpack_module_entity(payload) is None
 
     def test_analyzer_rebuilds_when_attach_fails(self, multi_module_project):
         analyzer = Analyzer(ASTParser(), FileProcessor())

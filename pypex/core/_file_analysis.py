@@ -6,7 +6,9 @@ y registran los errores en el ``FileAnalysisResult``.
 
 En el análisis en paralelo, la entidad de módulo viaja entre procesos sin sus nodos de
 Astroid (``detach_module_entity``), que no se pueden serializar; el proceso principal
-vuelve a parsear el archivo y los asigna de nuevo (``attach_module_entity``).
+vuelve a parsear el archivo y los asigna de nuevo (``attach_module_entity``). El proceso
+la serializa una sola vez (``pack_module_entity``) y el principal la recupera con
+``unpack_module_entity``.
 """
 
 from __future__ import annotations
@@ -110,12 +112,32 @@ def _read_file_info(parser: IASTParser, path: Path) -> tuple[int, int, str | Non
     return file_size, line_count, source
 
 
-def new_file_result(parser: IASTParser, path: Path) -> tuple[FileAnalysisResult, str | None]:
+def module_name(path: Path, project_root: Path | None = None) -> str:
+    """Nombre de módulo de ``path``: el mismo con el que lo parsea Astroid.
+
+    Un ``__init__.py`` toma el nombre de su paquete (``pkg``, no ``__init__``) y un
+    módulo dentro de paquetes, su nombre con puntos (``pkg.sub.mod``); fuera de un
+    paquete se usa la ruta relativa a ``project_root`` o, si no la hay, el nombre del
+    archivo.
+    """
+    # Importado aquí: ``pypex.parser.ast_parser`` importa ``pypex.core`` (ciclo)
+    from pypex.parser.ast_parser import resolve_module_name
+
+    try:
+        name = resolve_module_name(path, project_root)
+    except (OSError, RuntimeError, ValueError):
+        name = ""
+    return name or path.stem
+
+
+def new_file_result(
+    parser: IASTParser, path: Path, project_root: Path | None = None
+) -> tuple[FileAnalysisResult, str | None]:
     """Resultado vacío de ``path`` (tamaño y líneas) y su código fuente, si se pudo leer."""
     file_size, line_count, source = _read_file_info(parser, path)
     result = FileAnalysisResult(
         file_path=path,
-        module_name=path.stem,
+        module_name=module_name(path, project_root),
         file_size=file_size,
         line_count=line_count,
     )
@@ -133,7 +155,7 @@ def failed_file_result(path: Path, message: str, component: str) -> FileAnalysis
     except OSError:
         file_size = 0
     result = FileAnalysisResult(
-        file_path=path, module_name=path.stem, file_size=file_size, line_count=0
+        file_path=path, module_name=module_name(path), file_size=file_size, line_count=0
     )
     add_file_error(result, message, ErrorSeverity.CRITICAL, component)
     return result
@@ -179,8 +201,26 @@ def _exclusion_reason(file_processor: IFileProcessor, path: Path) -> str:
 # --- Errores ---------------------------------------------------------------------------
 
 
+def _extract_error_line(exc: BaseException | None) -> int | None:
+    """Primera línea positiva asociada a una excepción de parseo o a su causa."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for candidate in (current, getattr(current, "error", None)):
+            lineno = getattr(candidate, "lineno", None)
+            if isinstance(lineno, int) and not isinstance(lineno, bool) and lineno > 0:
+                return lineno
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def add_file_error(
-    result: FileAnalysisResult, message: str, severity: ErrorSeverity, component: str
+    result: FileAnalysisResult,
+    message: str,
+    severity: ErrorSeverity,
+    component: str,
+    line_number: int | None = None,
 ) -> None:
     """Registra en ``result`` un error del análisis de su archivo."""
     result.errors.append(
@@ -189,6 +229,7 @@ def add_file_error(
             severity=severity,
             component=component,
             file_path=str(result.file_path),
+            line_number=line_number,
         )
     )
 
@@ -254,21 +295,35 @@ def apply_module_metrics(
         result.entities = engine.get_entities_from_module(module_entity)
 
 
+# Componente del fallo del análisis avanzado -> prefijo del mensaje de error
+_FALLBACK_MESSAGES = {
+    "astroid_parser": "Astroid analysis failed",
+    "metrics_engine": "Metrics calculation failed",
+}
+
+
 def apply_ast_fallback(
-    parser: IASTParser, source: str | None, result: FileAnalysisResult, astroid_error: Exception
+    parser: IASTParser,
+    source: str | None,
+    result: FileAnalysisResult,
+    astroid_error: Exception,
+    component: str = "astroid_parser",
 ) -> None:
-    """Registra el fallo de Astroid y extrae métricas básicas con AST estándar."""
+    """Registra el fallo del análisis avanzado y extrae métricas básicas con AST estándar.
+
+    ``component`` indica qué falló: el parseo con Astroid (``astroid_parser``) o el
+    cálculo de métricas sobre el árbol ya construido (``metrics_engine``). En ambos casos
+    el archivo queda marcado con un error (``ErrorSeverity.ERROR``) para que nunca pase
+    silenciosamente como ``Correcto`` / puntuación 100 cuando no se calcularon métricas;
+    si el AST estándar puede parsearlo, igualmente se conservan sus ``basic_ast_data``.
+    """
     path = result.file_path
     logger.warning(
-        f"No se pudo realizar análisis avanzado con astroid para {path}: {astroid_error}. "
+        f"No se pudo realizar análisis avanzado ({component}) para {path}: {astroid_error}. "
         f"Utilizando AST estándar como alternativa."
     )
-    add_file_error(
-        result,
-        f"Astroid analysis failed: {astroid_error}",
-        ErrorSeverity.WARNING,
-        "astroid_parser",
-    )
+    prefix = _FALLBACK_MESSAGES.get(component, "Advanced analysis failed")
+    astroid_line = _extract_error_line(astroid_error)
 
     try:
         ast_tree = parser.parse_file(str(path), **_source_kwargs(source))
@@ -277,7 +332,22 @@ def apply_ast_fallback(
         result.basic_ast_data = ast_visitor.get_metrics()
     except Exception as e_ast:
         logger.error(f"Fallback a AST estándar también falló para {path}: {e_ast}")
-        add_file_error(result, f"AST fallback failed: {e_ast}", ErrorSeverity.ERROR, "ast_parser")
+        add_file_error(
+            result,
+            f"AST fallback failed: {e_ast}",
+            ErrorSeverity.ERROR,
+            "ast_parser",
+            line_number=_extract_error_line(e_ast) or astroid_line,
+        )
+        return
+
+    add_file_error(
+        result,
+        f"{prefix}: {astroid_error}",
+        ErrorSeverity.ERROR,
+        component,
+        line_number=astroid_line,
+    )
 
 
 # --- Entidades de módulo entre procesos ------------------------------------------------
@@ -341,8 +411,8 @@ def _node_refs(
 def detach_module_entity(module: ModuleEntity) -> DetachedModule:
     """Separa ``module`` de sus nodos de Astroid para enviarlo a otro proceso.
 
-    Si no se puede (un nodo fuera del árbol del módulo o datos no serializables), el
-    resultado no lleva entidad y el proceso principal la reconstruye.
+    Si algún nodo no está en el árbol del módulo, el resultado no lleva entidad y el
+    proceso principal la reconstruye.
     """
     tree = module.astroid_node
     nodes = _tree_nodes(tree) if tree is not None else []
@@ -351,13 +421,37 @@ def detach_module_entity(module: ModuleEntity) -> DetachedModule:
         return DetachedModule(module=None)
     for entity, _ in refs:
         entity.astroid_node = None
-    detached = DetachedModule(module=module, node_refs=refs, node_count=len(nodes))
+    return DetachedModule(module=module, node_refs=refs, node_count=len(nodes))
+
+
+def pack_module_entity(module: ModuleEntity) -> bytes | None:
+    """``module`` separado de sus nodos y serializado (una sola vez) para otro proceso.
+
+    Devuelve None si no se puede serializar (datos no serializables en la entidad):
+    el proceso principal la reconstruye. Serializar aquí, en lugar de dejarlo al
+    ``ProcessPoolExecutor``, evita que un dato no serializable haga fallar el futuro
+    y se pierda el resultado del archivo.
+    """
+    detached = detach_module_entity(module)
+    if detached.module is None:
+        return None
     try:
-        pickle.dumps(detached)
+        return pickle.dumps(detached, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception as e:
         logger.debug(f"Entidad de módulo no serializable ({e}); se reconstruirá")
-        return DetachedModule(module=None)
-    return detached
+        return None
+
+
+def unpack_module_entity(payload: bytes | None) -> DetachedModule | None:
+    """Inversa de ``pack_module_entity``; None si no hay entidad o no se puede leer."""
+    if payload is None:
+        return None
+    try:
+        detached = pickle.loads(payload)
+    except Exception as e:
+        logger.debug(f"Entidad de módulo ilegible ({e}); se reconstruirá")
+        return None
+    return detached if isinstance(detached, DetachedModule) else None
 
 
 def attach_module_entity(
