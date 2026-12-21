@@ -9,6 +9,7 @@ Classes:
     FunctionBodyStats: Recuentos y nombres del cuerpo de una función
 """
 
+import io
 import tokenize
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -76,6 +77,41 @@ _ABSTRACT_DECORATORS = (
     "abstractclassmethod",
     "abstractstaticmethod",
 )
+_TYPE_PARAMETER_NODES = tuple(
+    node_type
+    for node_type in (
+        getattr(astroid_nodes, "TypeVar", None),
+        getattr(astroid_nodes, "TypeVarTuple", None),
+        getattr(astroid_nodes, "ParamSpec", None),
+    )
+    if node_type is not None
+)
+
+
+def _type_parameter_names(scope: astroid_nodes.NodeNG) -> set[str]:
+    names: set[str] = set()
+    for param in getattr(scope, "type_params", ()):
+        name = getattr(param, "name", "")
+        if isinstance(name, astroid_nodes.NodeNG):
+            name = getattr(name, "name", "")
+        if isinstance(name, str):
+            names.add(name)
+    return names
+
+
+def _walrus_owner(node: astroid_nodes.NamedExpr) -> astroid_nodes.NodeNG | None:
+    parent = node.parent
+    while parent is not None and not isinstance(
+        parent,
+        (
+            astroid_nodes.Module,
+            astroid_nodes.ClassDef,
+            astroid_nodes.FunctionDef,
+            astroid_nodes.AsyncFunctionDef,
+        ),
+    ):
+        parent = parent.parent
+    return parent
 
 
 def iter_scope_statements(
@@ -146,19 +182,93 @@ def count_source_lines(lines: list[str], start_line: int, docstring_lines: range
         start_line: Número de línea de la primera de ellas.
         docstring_lines: Líneas que ocupa el docstring.
     """
-    counts = {"source_lines_of_code": 0, "comment_sloc": 0, "blank_lines_count": 0}
-    for line_no, line in enumerate(lines, start_line):
-        if line_no in docstring_lines:
+    classifier = SourceLineClassifier(lines, start_line=start_line, docstring_lines=docstring_lines)
+    counts = classifier.count(start_line, start_line + len(lines) - 1)
+    return {
+        key: counts[key] for key in ("source_lines_of_code", "comment_sloc", "blank_lines_count")
+    }
+
+
+class SourceLineClassifier:
+    """File-wide physical line classes, tokenized once and sliced for each entity."""
+
+    _IGNORED = {
+        tokenize.COMMENT,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENDMARKER,
+        tokenize.ENCODING,
+    }
+
+    def __init__(
+        self,
+        lines: list[str],
+        *,
+        start_line: int = 1,
+        docstring_lines: Iterable[int] = (),
+    ) -> None:
+        self.lines = lines
+        self.first_line = start_line
+        self.last_line = start_line + len(lines) - 1
+        self.docstring_lines = set(docstring_lines)
+        code_lines: set[int] = set()
+        comment_lines: set[int] = set()
+        source = "".join(lines)
+        try:
+            tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+            for token in tokens:
+                if token.type == tokenize.COMMENT:
+                    comment_lines.add(token.start[0] + start_line - 1)
+                elif token.type not in self._IGNORED:
+                    code_lines.update(
+                        range(token.start[0] + start_line - 1, token.end[0] + start_line)
+                    )
+        except (tokenize.TokenError, IndentationError):
+            # Keep all tokens emitted before malformed/incomplete syntax.
+            pass
+        code_lines.difference_update(self.docstring_lines)
+        self.code_lines = code_lines
+        self.comment_lines = comment_lines
+
+    def count(self, start_line: int, end_line: int) -> dict[str, int]:
+        counts = {
+            "source_lines_of_code": 0,
+            "docstring_sloc": 0,
+            "comment_sloc": 0,
+            "blank_lines_count": 0,
+        }
+        for line_no in range(max(start_line, self.first_line), min(end_line, self.last_line) + 1):
+            if line_no in self.code_lines:
+                counts["source_lines_of_code"] += 1
+            elif line_no in self.docstring_lines:
+                counts["docstring_sloc"] += 1
+            elif line_no in self.comment_lines:
+                counts["comment_sloc"] += 1
+            else:
+                counts["blank_lines_count"] += 1
+        return counts
+
+
+def all_docstring_lines(module_node: astroid_nodes.Module) -> set[int]:
+    """Physical lines occupied by every module, class, and function docstring."""
+    result: set[int] = set()
+    scope_types = (
+        astroid_nodes.Module,
+        astroid_nodes.ClassDef,
+        astroid_nodes.FunctionDef,
+        astroid_nodes.AsyncFunctionDef,
+    )
+    for scope in module_node.nodes_of_class(scope_types):
+        doc = getattr(scope, "doc_node", None)
+        if doc is None or not isinstance(getattr(doc, "value", None), str):
             continue
-        stripped = line.strip()
-        if not stripped:
-            key = "blank_lines_count"
-        elif stripped.startswith("#"):
-            key = "comment_sloc"
-        else:
-            key = "source_lines_of_code"
-        counts[key] += 1
-    return counts
+        start = getattr(doc, "lineno", None)
+        end = getattr(doc, "end_lineno", None) or start
+        if isinstance(start, int) and isinstance(end, int):
+            result.update(range(start, end + 1))
+    return result
 
 
 def parent_line_number(node: Any, attribute: str) -> int | None:
@@ -323,9 +433,28 @@ class FunctionBodyStats:
     def function_fields(self, func_node: FunctionNode) -> dict[str, Any]:
         """Campos de ``Function`` derivados del cuerpo recorrido."""
         declared = self.declared_globals | self.declared_nonlocals
+        imports: set[str] = set()
+        if isinstance(func_node, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef)):
+            for imp in func_node.nodes_of_class(
+                (astroid_nodes.Import, astroid_nodes.ImportFrom), skip_klass=_NESTED_SCOPE_NODES
+            ):
+                if imp.scope() != func_node:
+                    continue
+                for imported, alias in imp.names:
+                    name = alias or (
+                        imported.split(".")[0]
+                        if isinstance(imp, astroid_nodes.Import)
+                        else imported
+                    )
+                    if name != "*":
+                        imports.add(name)
         return {
             # Un nombre declarado global/nonlocal no es una variable local de la función
-            "local_variables": (_argument_names(func_node) | self.assigned_names) - declared,
+            "local_variables": (
+                (_argument_names(func_node) | self.assigned_names | imports)
+                - declared
+                - _type_parameter_names(func_node)
+            ),
             "is_generator": self.yield_expressions_count > 0,
             "yield_expressions_count": self.yield_expressions_count,
             "assert_statements_count": self.assert_statements_count,
@@ -347,6 +476,9 @@ class FunctionBodyStats:
     def _record(self, node: astroid_nodes.NodeNG, func_node: astroid_nodes.NodeNG) -> None:
         if isinstance(node, (astroid_nodes.AssignName, astroid_nodes.Global)):
             self._record_name_binding(node, func_node)
+        elif isinstance(node, astroid_nodes.NamedExpr):
+            if isinstance(node.target, astroid_nodes.AssignName):
+                self.assigned_names.add(node.target.name)
         elif isinstance(node, astroid_nodes.Nonlocal):
             self.declared_nonlocals.update(node.names)
         elif isinstance(node, (astroid_nodes.Try, astroid_nodes.TryStar)):
@@ -434,6 +566,24 @@ def _resolve_import_from_binding(
     return None
 
 
+_OS_PATH_MODULES = frozenset({"ntpath", "posixpath"})
+
+
+def _canonical_multi_target(qnames: list[str]) -> str:
+    """Reduce varios destinos inferidos para una única llamada a uno determinista.
+
+    Astroid infiere ``os.path.*`` como dos candidatos (``ntpath.*`` y ``posixpath.*``);
+    ambos representan la misma función ``os.path.*``. Para otros casos ambiguos, se
+    elige el primero en orden léxico para no inflar el fan-out por una sola llamada.
+    """
+    split = [q.rsplit(".", 1) for q in qnames if "." in q]
+    if len(split) == len(qnames) and {mod for mod, _ in split} <= _OS_PATH_MODULES:
+        attrs = {attr for _, attr in split}
+        if len(attrs) == 1:
+            return f"os.path.{next(iter(attrs))}"
+    return qnames[0]
+
+
 @dataclass(frozen=True)
 class CallResolver:
     """Resuelve a nombres cualificados las llamadas hechas desde un módulo."""
@@ -451,26 +601,32 @@ class CallResolver:
         return cls(module_name=module_node.name, is_package=is_package)
 
     def add_call_targets(self, call_node: astroid_nodes.Call, callees: set[str]) -> None:
-        """Añade a ``callees`` los nombres cualificados a los que puede resolverse la llamada.
+        """Añade a ``callees`` el nombre cualificado al que se resuelve la llamada.
 
-        Usa la inferencia de astroid y, si no resuelve nada, el import que liga el nombre
-        llamado. Si la inferencia falla, se recurre al import o al texto de la expresión.
+        Cada sitio de llamada aporta a lo sumo un destino para evitar que variantes de
+        plataforma (p. ej. ``os.path.join`` -> ``ntpath.join`` y ``posixpath.join``)
+        dupliquen el fan-out. Si la inferencia no resuelve nada o falla, recurre al
+        import que liga el nombre o al texto de la expresión.
         """
         try:
-            resolved = False
+            inferred_qnames: list[str] = []
             for inferred_called in call_node.func.infer():
                 if inferred_called is not astroid.Uninferable and hasattr(inferred_called, "qname"):
-                    callees.add(inferred_called.qname())
-                    resolved = True
-            if not resolved:
+                    qname = inferred_called.qname()
+                    if isinstance(qname, str) and qname not in inferred_qnames:
+                        inferred_qnames.append(qname)
+            if len(inferred_qnames) == 1:
+                callees.add(inferred_qnames[0])
+            elif len(inferred_qnames) > 1:
                 imported_call = self._resolve_imported_call(call_node.func)
-                if imported_call:
-                    callees.add(imported_call)
+                callees.add(imported_call or _canonical_multi_target(inferred_qnames))
+            else:
+                imported_call = self._resolve_imported_call(call_node.func)
+                callees.add(imported_call or call_node.func.as_string())
         except astroid.InferenceError:
             func_str = call_node.func.as_string()
             fallback = self._resolve_imported_call(call_node.func) or func_str
-            if fallback:
-                callees.add(fallback)
+            callees.add(fallback)
 
     def _resolve_imported_call(self, func_expr: astroid_nodes.NodeNG) -> str | None:
         """Resolve a call through its import binding without requiring inference."""
@@ -607,14 +763,45 @@ def class_attributes(cls_node: astroid_nodes.ClassDef) -> dict[str, str]:
     Una reasignación sin anotación no sustituye la anotación declarada antes.
     """
     attributes = _TypedNames()
-    for assign_node in cls_node.nodes_of_class(astroid_nodes.AssignName):
+    for assign_node in cls_node.nodes_of_class(
+        astroid_nodes.AssignName, skip_klass=_NESTED_SCOPE_NODES
+    ):
         if assign_node.scope() == cls_node:
+            parent_assign = assign_node.parent
+            if isinstance(parent_assign, astroid_nodes.Assign) and isinstance(
+                parent_assign.value, astroid_nodes.Lambda
+            ):
+                continue
+            if isinstance(parent_assign, astroid_nodes.AnnAssign) and isinstance(
+                parent_assign.value, astroid_nodes.Lambda
+            ):
+                continue
             attributes.record(
                 assign_node.name,
                 _class_attribute_type(assign_node),
                 _is_annotated_target(assign_node),
             )
-    return attributes.types
+    for imp_node in cls_node.nodes_of_class(
+        (astroid_nodes.Import, astroid_nodes.ImportFrom), skip_klass=_NESTED_SCOPE_NODES
+    ):
+        if imp_node.scope() != cls_node:
+            continue
+        for name, alias in imp_node.names:
+            local = alias or (
+                name.split(".")[0] if isinstance(imp_node, astroid_nodes.Import) else name
+            )
+            if local != "*":
+                attributes.record(local, "Any", False)
+    for named_expr in cls_node.nodes_of_class(astroid_nodes.NamedExpr):
+        if _walrus_owner(named_expr) is cls_node and isinstance(
+            named_expr.target, astroid_nodes.AssignName
+        ):
+            attributes.record(named_expr.target.name, "Any", False)
+    return {
+        name: value
+        for name, value in attributes.types.items()
+        if name not in _type_parameter_names(cls_node)
+    }
 
 
 def _first_parameter_name(
@@ -683,11 +870,20 @@ def base_class_qnames(cls_node: astroid_nodes.ClassDef) -> list[str]:
     """Nombres cualificados de las bases de la clase (texto de la expresión si no se infieren)."""
     qnames: list[str] = []
     for base_expr_node in cls_node.bases:
+        candidates: list[str] = []
         try:
             for inf_base in base_expr_node.infer():
-                qnames.append(_base_class_name(base_expr_node, inf_base))
+                candidate = _base_class_name(base_expr_node, inf_base)
+                if candidate not in candidates:
+                    candidates.append(candidate)
         except astroid.InferenceError:
-            qnames.append(base_expr_node.as_string())
+            candidates.append(base_expr_node.as_string())
+        if candidates:
+            # Prefer public names when inference returns both a public alias and its
+            # private implementation (for example abc.ABCMeta / _py_abc.ABCMeta).
+            qnames.append(
+                min(candidates, key=lambda value: ("._" in value or value.startswith("_"), value))
+            )
     return qnames
 
 
@@ -759,7 +955,7 @@ def _is_abstract_class(
     cls_node: astroid_nodes.ClassDef, base_qnames: list[str], abstract_methods: list[str]
 ) -> bool:
     """True si la clase tiene métodos abstractos, hereda de ``ABC`` o usa ``ABCMeta``."""
-    abc_bases = ("abc.ABC", "ABC", "abc.ABCMeta", "ABCMeta")
+    abc_bases = ("abc.ABC", "ABC")
     return (
         bool(abstract_methods)
         or any(base in abc_bases for base in base_qnames)
@@ -819,7 +1015,9 @@ def class_trait_fields(
         "is_dataclass": _is_dataclass(decorators),
         "is_exception_class": _is_exception_class(mro_qnames, base_qnames),
         # El primer elemento del MRO es la propia clase
-        "inheritance_depth": len(mro_qnames) - 1 if mro_qnames else 0,
+        "inheritance_depth": sum(qname != "builtins.object" for qname in mro_qnames[1:])
+        if mro_qnames
+        else 0,
         "mro_qnames": mro_qnames,
         "static_methods_count": method_kinds["staticmethod"],
         "class_methods_count": method_kinds["classmethod"],
@@ -862,16 +1060,39 @@ def module_variables(
     module_vars = _TypedNames()
     module_consts: dict[str, Any] = {}
     for assign_node in module_node.nodes_of_class(
-        (astroid_nodes.AssignName, astroid_nodes.AnnAssign)
+        (astroid_nodes.AssignName, astroid_nodes.AnnAssign), skip_klass=_NESTED_SCOPE_NODES
     ):
         if assign_node.scope() != module_node:
             continue
         name, annotation, value_node = _module_assignment(assign_node)
-        if not name:
+        if not name or name in _type_parameter_names(module_node):
             continue
         module_vars.record(name, annotation, isinstance(assign_node, astroid_nodes.AnnAssign))
         if value_node and isinstance(value_node, astroid_nodes.Const):
             module_consts[name] = value_node.value
+    for imp_node in module_node.nodes_of_class(
+        (astroid_nodes.Import, astroid_nodes.ImportFrom), skip_klass=_NESTED_SCOPE_NODES
+    ):
+        if imp_node.scope() != module_node:
+            continue
+        for imported, alias in imp_node.names:
+            name = alias or (
+                imported.split(".")[0] if isinstance(imp_node, astroid_nodes.Import) else imported
+            )
+            if name != "*":
+                module_vars.record(name, "Any", False)
+    for named_expr in module_node.nodes_of_class(astroid_nodes.NamedExpr):
+        if _walrus_owner(named_expr) is module_node and isinstance(
+            named_expr.target, astroid_nodes.AssignName
+        ):
+            module_vars.record(named_expr.target.name, "Any", False)
+    for param_node in module_node.nodes_of_class(_TYPE_PARAMETER_NODES):
+        if param_node.scope() is not module_node:
+            continue
+        name = getattr(param_node, "name", "")
+        if isinstance(name, astroid_nodes.NodeNG):
+            name = getattr(name, "name", "")
+        module_vars.types.pop(name, None)
     return module_vars.types, module_consts
 
 
@@ -950,7 +1171,7 @@ def future_imports(module_node: astroid_nodes.Module) -> set[str]:
     return {
         name
         for imp_from_node in module_node.nodes_of_class(astroid_nodes.ImportFrom)
-        if imp_from_node.modname == "__future__"
+        if (imp_from_node.level or 0) == 0 and imp_from_node.modname == "__future__"
         for name, _ in imp_from_node.names
     }
 

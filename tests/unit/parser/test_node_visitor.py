@@ -1,5 +1,6 @@
 import ast
 import textwrap
+from pathlib import Path
 
 from pypex.parser.node_visitor import ASTNodeVisitor
 
@@ -36,7 +37,7 @@ class C:
     assert metrics["conditional_count"] == 1
     assert metrics["loop_count"] == 3
     assert metrics["try_except_count"] == 1
-    assert metrics["call_graph"]["C.sync"] == {"helper", "run", "work"}
+    assert metrics["call_graph"]["C.sync"] == {"helper", "self.run", "work"}
     assert {"x", "y", "a", "b", "item"} <= visitor.variables
     assert metrics["complexity_node_count"] == 5
 
@@ -195,3 +196,73 @@ class TestBindingNodes:
     def test_starred_and_nested_assignment_targets(self):
         visitor = _visit("first, *(second, third), obj.attr, d[k] = items\n")
         assert visitor.variables == {"first", "second", "third"}
+
+
+class TestDeepTreeIterativeSafety:
+    """Árboles muy profundos (elif largos, concatenaciones largas) no lanzan RecursionError."""
+
+    def test_ast_node_visitor_handles_deep_elif_and_concat_chains(self):
+        elif_lines = ["def many(x):", "    if x == 0:\n        return f(0)"]
+        elif_lines.extend(f"    elif x == {i}:\n        return f({i})" for i in range(1, 500))
+        elif_lines.append("    else:\n        return f(-1)")
+        tree_elif = ast.parse("\n".join(elif_lines))
+        visitor_elif = ASTNodeVisitor()
+        visitor_elif.visit(tree_elif)
+        assert visitor_elif.conditional_count == 500
+        assert visitor_elif.call_graph["many"] == {"f"}
+
+        concat_src = "def cat():\n    return " + " + ".join(['"a"'] * 500) + "\n"
+        tree_concat = ast.parse(concat_src)
+        visitor_concat = ASTNodeVisitor()
+        visitor_concat.visit(tree_concat)
+        assert visitor_concat.function_count == 1
+
+    def test_essential_and_design_complexity_handle_400_elifs_without_recursion_error(
+        self, tmp_path
+    ):
+        from pypex.metrics.complexity.essential_complexity import EssentialComplexityMetric
+        from pypex.metrics.design.design_complexity import DesignComplexityMetric
+        from pypex.parser.ast_parser import ASTParser
+        from pypex.parser.astroid_visitor import AstroidNodeVisitor
+
+        lines = ["def many(x):", "    if x == 0:\n        return f(0)"]
+        lines.extend(f"    elif x == {i}:\n        return f({i})" for i in range(1, 360))
+        lines.append("    else:\n        return f(-1)")
+        target = tmp_path / "deep_elif.py"
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tree = ASTParser().parse_with_astroid(target)
+        mod = AstroidNodeVisitor(tree, str(target)).analyze()
+        fn = mod.functions[0]
+
+        assert EssentialComplexityMetric().calculate_function(fn) == 1.0
+        assert DesignComplexityMetric().calculate_function(fn) == 361.0
+
+    def test_deep_500_elif_binary_and_ternary_chains_analyze_fully_with_astroid(self, tmp_path):
+        from pypex.core.analyzer import Analyzer
+        from pypex.core.file_processor import FileProcessor
+        from pypex.parser.ast_parser import ASTParser
+
+        elif_lines = ["def many500(x):", "    if x == 0:\n        return f(0)"]
+        elif_lines.extend(f"    elif x == {i}:\n        return f({i})" for i in range(1, 500))
+        elif_lines.append("    else:\n        return f(-1)")
+        (tmp_path / "elif500.py").write_text("\n".join(elif_lines) + "\n", encoding="utf-8")
+        (tmp_path / "bin400.py").write_text(
+            "def add400(a):\n    return " + " + ".join(["a"] * 400) + "\n", encoding="utf-8"
+        )
+        ternary = "1"
+        for i in range(300):
+            ternary = f"{i} if c else {ternary}"
+        (tmp_path / "tern300.py").write_text(
+            f"def tern(c):\n    return {ternary}\n", encoding="utf-8"
+        )
+
+        results = Analyzer(ASTParser(), FileProcessor()).analyze(str(tmp_path))
+        by_name = {Path(k).name: v for k, v in results.files.items()}
+        for name in ("elif500.py", "bin400.py", "tern300.py"):
+            fr = by_name[name]
+            assert fr.was_successful and fr.has_detailed_metrics
+            assert len(fr.entities) == 1
+            assert not fr.entities[0].metrics.errors
+        assert by_name["elif500.py"].entities[0].metrics.metrics["cyclomatic_complexity"] == 501.0
+        assert by_name["bin400.py"].entities[0].metrics.metrics["cognitive_complexity"] == 0.0
+        assert by_name["tern300.py"].entities[0].metrics.metrics["cognitive_complexity"] > 0.0

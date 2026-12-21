@@ -22,7 +22,7 @@ from typing import Any
 from pypex.core._file_analysis import count_lines
 from pypex.core.interfaces import IASTParser, IFileProcessor, InvalidProjectError, IProject
 from pypex.core.results import AnalysisError, ErrorSeverity
-from pypex.parser._astroid_helpers import count_source_lines
+from pypex.parser._astroid_helpers import SourceLineClassifier
 from pypex.parser.astroid_visitor import AstroidNodeVisitor
 from pypex.parser.code_entities import Module
 from pypex.parser.code_entities import Project as ProjectEntity
@@ -72,16 +72,20 @@ def _module_parts(relative_path: Path) -> list[str]:
     return parts
 
 
-def _ast_docstring_lines(tree: ast.Module) -> range:
-    """Líneas que ocupa el docstring del módulo en el AST estándar (vacío si no tiene)."""
-    first = tree.body[0] if tree.body else None
-    if (
-        isinstance(first, ast.Expr)
-        and isinstance(first.value, ast.Constant)
-        and isinstance(first.value.value, str)
-    ):
-        return range(first.lineno, (first.end_lineno or first.lineno) + 1)
-    return range(0)
+def _ast_docstring_lines(tree: ast.Module) -> set[int]:
+    """Líneas de docstrings en todos los ámbitos del AST estándar."""
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        first = node.body[0] if node.body else None
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            lines.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
+    return lines
 
 
 def _ast_line_counts(tree: ast.Module, source: str) -> dict[str, int]:
@@ -90,10 +94,9 @@ def _ast_line_counts(tree: ast.Module, source: str) -> dict[str, int]:
     Clasifica las líneas igual que ``AstroidNodeVisitor`` (``count_source_lines``), de modo
     que un módulo analizado con el fallback suma lo mismo en los totales del proyecto.
     """
-    docstring_lines = _ast_docstring_lines(tree)
-    counts = count_source_lines(io.StringIO(source).readlines(), 1, docstring_lines)
-    counts["docstring_sloc"] = len(docstring_lines)
-    return counts
+    lines = io.StringIO(source).readlines()
+    classifier = SourceLineClassifier(lines, docstring_lines=_ast_docstring_lines(tree))
+    return classifier.count(1, len(lines))
 
 
 def _complete_from_ast(module: Module, tree: Any, source: str) -> dict[str, Any] | None:
@@ -385,7 +388,9 @@ class Project(IProject):
 
     def _analyze_with_astroid(self, module: Module, file_path: Path, source: str) -> Module:
         """Completa ``module`` con las entidades que extrae AstroidNodeVisitor."""
-        astroid_module = self.ast_parser.parse_with_astroid(str(file_path), source=source)
+        astroid_module = self.ast_parser.parse_with_astroid(
+            str(file_path), source=source, project_root=self.path
+        )
         if not astroid_module:
             logger.warning(f"Astroid no pudo parsear {file_path}")
             return module

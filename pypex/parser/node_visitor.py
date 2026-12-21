@@ -80,6 +80,53 @@ class ASTNodeVisitor(ast.NodeVisitor):
         self.current_function: str | None = None
         # Clases y funciones que rodean al nodo actual, para cualificar los nombres
         self._scope: list[str] = []
+        # Pila explícita usada por ``visit()`` para evitar ``RecursionError`` en árboles profundos
+        self._stack: list[tuple[str, Any]] | None = None
+
+    def visit(self, node: ast.AST) -> Any:
+        """Recorre ``node`` iterativamente para soportar árboles profundos sin ``RecursionError``."""
+        if self._stack is not None:
+            self._stack.append(("visit", node))
+            return None
+        stack: list[tuple[str, Any]] = [("visit", node)]
+        self._stack = stack
+        try:
+            while stack:
+                action, payload = stack.pop()
+                if action == "visit":
+                    method = "visit_" + payload.__class__.__name__
+                    visitor = getattr(self, method, self.generic_visit)
+                    visitor(payload)
+                elif action == "enter_scope":
+                    self.current_function, scope_name = payload
+                    if scope_name is not None:
+                        self._scope.append(scope_name)
+                elif action == "exit_scope":
+                    old_function, pop_scope = payload
+                    if pop_scope and self._scope:
+                        self._scope.pop()
+                    self.current_function = old_function
+        finally:
+            self._stack = None
+        return None
+
+    def generic_visit(self, node: ast.AST) -> None:
+        """Encola los hijos en orden de aparición sin recursión de Python."""
+        if self._stack is None:
+            super().generic_visit(node)
+            return
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            self._stack.append(("visit", child))
+
+    def _push_nodes(self, nodes: list[ast.AST]) -> None:
+        """Encola ``nodes`` para visitarlos en el orden dado (FIFO sobre pila LIFO)."""
+        if self._stack is None:
+            for item in nodes:
+                self.visit(item)
+            return
+        for item in reversed(nodes):
+            self._stack.append(("visit", item))
 
     # --- Definiciones ---------------------------------------------------------------------
 
@@ -94,12 +141,37 @@ class ASTNodeVisitor(ast.NodeVisitor):
         # setdefault: una redefinición (p. ej. ``@x.setter``) acumula sus llamadas
         self.call_graph.setdefault(qualified_name, set())
 
-        old_function = self.current_function
-        self.current_function = qualified_name
-        self._scope.append(node.name)
-        self.generic_visit(node)
-        self._scope.pop()
-        self.current_function = old_function
+        header_nodes: list[ast.AST] = [
+            *node.decorator_list,
+            *node.args.defaults,
+            *(d for d in node.args.kw_defaults if d is not None),
+            *(
+                arg.annotation
+                for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+                if arg.annotation
+            ),
+            *([node.returns] if node.returns else []),
+        ]
+        if self._stack is None:
+            old_function = self.current_function
+            self.current_function = None
+            for item in header_nodes:
+                self.visit(item)
+            self.current_function = qualified_name
+            self._scope.append(node.name)
+            for statement in node.body:
+                self.visit(statement)
+            self._scope.pop()
+            self.current_function = old_function
+            return
+
+        # Orden LIFO: se ejecutan cabecera (current_function=None), luego cuerpo (en ámbito),
+        # y al final se restaura el ámbito previo.
+        self._stack.append(("exit_scope", (self.current_function, True)))
+        self._push_nodes(list(node.body))
+        self._stack.append(("enter_scope", (qualified_name, node.name)))
+        self._push_nodes(header_nodes)
+        self.current_function = None
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         """Visita una definición de función."""
@@ -112,18 +184,41 @@ class ASTNodeVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         """Visita una definición de clase."""
         self.class_count += 1
-        self._scope.append(node.name)
-        self.generic_visit(node)
-        self._scope.pop()
+        header_nodes: list[ast.AST] = [
+            *node.decorator_list,
+            *node.bases,
+            *(keyword.value for keyword in node.keywords),
+        ]
+        if self._stack is None:
+            old_function = self.current_function
+            self.current_function = None
+            for item in header_nodes:
+                self.visit(item)
+            self._scope.append(node.name)
+            for statement in node.body:
+                self.visit(statement)
+            self._scope.pop()
+            self.current_function = old_function
+            return
+
+        self._stack.append(("exit_scope", (self.current_function, True)))
+        self._push_nodes(list(node.body))
+        self._stack.append(("enter_scope", (None, node.name)))
+        self._push_nodes(header_nodes)
+        self.current_function = None
 
     def visit_Import(self, node: ast.Import) -> None:
         """Visita una declaración de importación."""
         self.import_count += len(node.names)
+        self.variables.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         """Visita una declaración de importación desde."""
         self.import_count += len(node.names)
+        self.variables.update(
+            alias.asname or alias.name for alias in node.names if alias.name != "*"
+        )
         self.generic_visit(node)
 
     # --- Control de flujo -----------------------------------------------------------------
@@ -188,7 +283,7 @@ class ASTNodeVisitor(ast.NodeVisitor):
             if isinstance(node.func, ast.Name):
                 called_func_name = node.func.id
             elif isinstance(node.func, ast.Attribute):
-                called_func_name = node.func.attr
+                called_func_name = ast.unparse(node.func)
 
             if called_func_name:
                 self.call_graph[self.current_function].add(called_func_name)

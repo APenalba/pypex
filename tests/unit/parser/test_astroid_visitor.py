@@ -122,12 +122,44 @@ def _method(cls: Class, name: str) -> Function:
 
 
 class TestModuleEntity:
+    def test_relative_future_import_is_not_future_feature(self, analyze):
+        module = analyze("from .__future__ import annotations\n")
+        assert module.future_imports == set()
+
+    def test_comprehension_walrus_and_import_aliases_are_bindings(self, analyze):
+        module = analyze("""\
+            from os import path as module_path
+            module_values = [(item := value) for value in values]
+            class C:
+                from pathlib import Path as LocalPath
+                paths = [(chosen := value) for value in values]
+                def f(self):
+                    import json as local_json
+                    return [(kept := item) for item in values]
+            """)
+        assert {"module_path", "module_values", "item"} <= set(module.variables)
+        cls = _cls(module, "C")
+        assert {"LocalPath", "paths", "chosen"} <= set(cls.attributes)
+        method = next(m for m in cls.methods if m.name == "f")
+        assert {"local_json", "kept"} <= method.local_variables
+
+    def test_pep695_type_parameters_are_not_reported_as_variables(self, analyze):
+        module = analyze("""\
+            type Alias[T, *Ts, **P] = tuple[T]
+            def ident[U](value: U): return value
+            class Box[V]: pass
+            """)
+        assert "Alias" in module.variables
+        assert not {"T", "Ts", "P", "U", "V"} & set(module.variables)
+        assert _func(module, "ident").local_variables == {"value"}
+        assert "V" not in _cls(module, "Box").attributes
+
     def test_module_lines_and_docstring(self, analyze):
         mod = analyze(FUNCS_SRC)
         assert (mod.name, mod.line_start, mod.line_end) == ("sample", 1, 18)
         assert mod.docstring.startswith("Modulo de ejemplo.")
         # El docstring ocupa 4 líneas físicas (incluida la del cierre ``"""``)
-        assert (mod.docstring_sloc, mod.comment_sloc) == (4, 1)
+        assert (mod.docstring_sloc, mod.comment_sloc) == (5, 1)
         assert [f.name for f in mod.functions] == ["helper", "documented"]
         assert mod.classes == []
 
@@ -305,6 +337,58 @@ def f():
 
 
 class TestFunctions:
+    def test_nested_functions_and_classes_are_attached_recursively(self, analyze):
+        module = analyze("""\
+            def outer():
+                def middle():
+                    def inner():
+                        return target()
+                class Local:
+                    class Deeper:
+                        pass
+                    def method(self):
+                        pass
+            """)
+        outer = _func(module, "outer")
+        middle = outer.nested_functions[0]
+        assert middle.name == "middle"
+        assert middle.nested_functions[0].name == "inner"
+        local = outer.inner_classes[0]
+        assert local.inner_classes[0].name == "Deeper"
+        assert local.methods[0].name == "method"
+
+    def test_lambda_calls_are_resolved(self, analyze):
+        module = analyze("f = lambda x: target(x)\n")
+        assert _func(module, "f").calls == {"target"}
+
+    def test_class_level_lambda_is_a_method_with_calls(self, analyze):
+        module = analyze("class C:\n    handler = lambda self: target(self)\n")
+        cls = _cls(module, "C")
+        assert cls.attributes == {}
+        assert len(cls.methods) == 1
+        assert cls.methods[0].name == "handler"
+        assert cls.methods[0].is_method is True
+        assert cls.methods[0].calls == {"target"}
+
+    def test_signature_calls_are_not_function_body_calls(self, analyze):
+        module = analyze("def f(x=make_default(), y: Foo() = 1) -> Bar():\n    return run()\n")
+        assert _func(module, "f").calls == {"run"}
+
+    def test_redefinitions_keep_independent_call_sets(self, analyze):
+        module = analyze("""\
+            class C:
+                @property
+                def value(self):
+                    return getter_call()
+                @value.setter
+                def value(self, item):
+                    setter_call(item)
+            """)
+        getter, setter = _cls(module, "C").methods
+        assert getter.calls == {"getter_call"}
+        assert setter.calls == {"setter_call"}
+        assert getter.calls is not setter.calls
+
     def test_function_lines_docstring_and_counts(self, analyze):
         f = _func(analyze(FUNCS_SRC), "documented")
         assert (f.line_start, f.line_end, f.length) == (13, 18, 6)
@@ -538,6 +622,13 @@ def by_subscript():
 
 
 class TestClasses:
+    def test_abcmeta_base_is_a_metaclass_not_abstract_class(self, analyze):
+        module = analyze("from abc import ABCMeta\nclass MyMeta(ABCMeta): pass\n")
+        cls = _cls(module, "MyMeta")
+        assert cls.base_classes == ["abc.ABCMeta"]
+        assert cls.is_abstract_class is False
+        assert cls.inheritance_depth == 2
+
     def test_class_lines_docstring_and_sloc(self, analyze):
         base = _cls(analyze(CLASSES_SRC), "Base")
         assert base.docstring == "Doc base."
@@ -610,7 +701,7 @@ class TestClasses:
         base, child = _cls(mod, "Base"), _cls(mod, "Child")
         assert base.base_classes == ["abc.ABC"] and child.base_classes == ["sample.Base"]
         assert child.mro_qnames == ["sample.Child", "sample.Base", "abc.ABC", "builtins.object"]
-        assert child.inheritance_depth == 3 and child.has_inheritance
+        assert child.inheritance_depth == 2 and child.has_inheritance
 
     def test_dataclass_detection_by_name(self, analyze):
         dc = _cls(analyze(CLASSES_SRC), "DC")

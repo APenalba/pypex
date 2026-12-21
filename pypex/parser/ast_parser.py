@@ -8,7 +8,10 @@ Classes:
 """
 
 import ast
+import os
+import sys
 import tokenize
+import warnings
 from pathlib import Path
 
 import astroid
@@ -21,6 +24,34 @@ logger = get_logger(__name__)
 
 def resolve_module_name(file_path: Path, project_root: Path | None = None) -> str:
     """Resolve a filesystem path to a stable dotted Python module name."""
+    root = Path(project_root).resolve() if project_root is not None else None
+    logical = Path(os.path.abspath(file_path))
+    if root is not None:
+        # Mantener la ruta lógica para enlaces simbólicos que viven dentro de ``root``
+        # (``pkg/alias.py`` -> ``pkg.alias`` aunque apunte fuera del árbol).
+        path_in_root: Path | None = None
+        for candidate in (logical, Path(file_path).resolve()):
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            path_in_root = candidate
+            break
+        if path_in_root is not None:
+            # If ``project_root`` itself is a package (contains ``__init__.py``),
+            # resolve relative to the parent of its enclosing package hierarchy so
+            # ``pkg/__init__.py`` resolves to ``"pkg"`` (never ``""``) and
+            # ``pkg/mod.py`` resolves to ``"pkg.mod"``. Otherwise keep ``root`` as
+            # the strict boundary (preserving PEP 420 namespace prefixes without
+            # climbing into unrelated ancestor ``__init__.py`` files).
+            base = root
+            while (base / "__init__.py").is_file() and base.parent != base:
+                base = base.parent
+            relative = path_in_root.relative_to(base)
+            parts = list(relative.with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts.pop()
+            return ".".join(parts) or path_in_root.stem
     path = Path(file_path).resolve()
     package_parts: list[str] = []
     current = path.parent
@@ -33,18 +64,6 @@ def resolve_module_name(file_path: Path, project_root: Path | None = None) -> st
         if path.stem != "__init__":
             package_parts.append(path.stem)
         return ".".join(package_parts)
-
-    if project_root is not None:
-        root = Path(project_root).resolve()
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            pass
-        else:
-            parts = list(relative.with_suffix("").parts)
-            if parts and parts[-1] == "__init__":
-                parts.pop()
-            return ".".join(parts)
 
     return path.stem
 
@@ -88,7 +107,7 @@ class ASTParser(IASTParser):
         source = self._load_source(file_path, source)
         try:
             ast_tree = ast.parse(source, filename=str(path))
-        except (SyntaxError, ValueError) as e:
+        except (SyntaxError, ValueError, RecursionError) as e:
             logger.error(f"Error de sintaxis parseando {file_path}: {str(e)}")
             raise ParsingError(f"Error al parsear {file_path}: {str(e)}") from e
         logger.debug(f"AST generado correctamente para {path}")
@@ -148,7 +167,26 @@ class ASTParser(IASTParser):
 
         try:
             module_name = resolve_module_name(path, Path(project_root) if project_root else None)
-            astroid_tree = astroid.parse(content, module_name=module_name, path=str(path))
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning, module=r"^astroid\b")
+                try:
+                    astroid_tree = astroid.parse(content, module_name=module_name, path=str(path))
+                except RecursionError:
+                    # Árboles válidos profundos (p. ej. 500 ramas elif o concatenaciones
+                    # largas) pueden superar el límite por defecto (1000) dentro del
+                    # constructor recursivo de Astroid. Se reintenta una sola vez con un
+                    # techo acotado restaurando el límite original al salir.
+                    previous_limit = sys.getrecursionlimit()
+                    elevated_limit = min(max(previous_limit * 4, 4000), 6000)
+                    if elevated_limit <= previous_limit:
+                        raise
+                    sys.setrecursionlimit(elevated_limit)
+                    try:
+                        astroid_tree = astroid.parse(
+                            content, module_name=module_name, path=str(path)
+                        )
+                    finally:
+                        sys.setrecursionlimit(previous_limit)
         except Exception as e:
             logger.error(f"Error parseando {file_path} con Astroid: {str(e)}")
             raise ParsingError(f"Error al parsear {file_path} con astroid: {str(e)}") from e

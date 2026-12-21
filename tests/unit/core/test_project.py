@@ -103,7 +103,7 @@ class TestParseFileAstFallback:
         metrics = project.basic_ast_data["mod.py"]
         assert metrics["import_count"] == 1
         assert (metrics["class_count"], metrics["function_count"]) == (1, 1)
-        assert metrics["call_graph"] == {"A.__init__": {"getcwd"}}
+        assert metrics["call_graph"] == {"A.__init__": {"os.getcwd"}}
 
     def test_fallback_without_tree_leaves_module_untouched(self, tmp_path):
         project = self._project(tmp_path, "x = 1\n")
@@ -354,7 +354,9 @@ class TestParseFileWithRealParser:
         assert module is not None
         assert [f.name for f in module.functions] == ["f"]
         read_source.assert_called_once_with(tmp_path / "mod.py")
-        parse_with_astroid.assert_called_once_with(str(tmp_path / "mod.py"), source=source)
+        parse_with_astroid.assert_called_once_with(
+            str(tmp_path / "mod.py"), source=source, project_root=tmp_path
+        )
 
     def test_pep263_encoding_is_used_for_line_metrics(self, tmp_path):
         (tmp_path / "mod.py").write_text("x = 1\n")

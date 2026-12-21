@@ -185,6 +185,37 @@ class TestASTParser:
         assert resolve_module_name(file_path, tmp_path) == "flat.consumer"
         assert resolve_module_name(file_path) == "consumer"
 
+    def test_project_root_stops_parent_package_search_and_keeps_namespace_parts(self, tmp_path):
+        (tmp_path / "__init__.py").write_text("")
+        root = tmp_path / "project"
+        (root / "ns" / "pkg").mkdir(parents=True)
+        (root / "ns" / "pkg" / "__init__.py").write_text("")
+        path = root / "ns" / "pkg" / "mod.py"
+        path.write_text("x = 1\n")
+        assert resolve_module_name(path, root) == "ns.pkg.mod"
+
+    def test_resolve_module_name_when_project_root_is_a_package(self, tmp_path):
+        pkg = tmp_path / "mypkg"
+        sub = pkg / "core"
+        sub.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("")
+        (sub / "__init__.py").write_text("")
+        (pkg / "cli.py").write_text("")
+        (sub / "mod.py").write_text("")
+        assert resolve_module_name(pkg / "__init__.py", pkg) == "mypkg"
+        assert resolve_module_name(pkg / "cli.py", pkg) == "mypkg.cli"
+        assert resolve_module_name(sub / "__init__.py", pkg) == "mypkg.core"
+        assert resolve_module_name(sub / "mod.py", sub) == "mypkg.core.mod"
+
+    def test_parse_file_wraps_recursion_error(self, ast_parser, tmp_path, monkeypatch):
+        path = tmp_path / "recursive.py"
+        path.write_text("x = 1\n")
+        monkeypatch.setattr(
+            ast, "parse", lambda *args, **kwargs: (_ for _ in ()).throw(RecursionError("deep"))
+        )
+        with pytest.raises(ParsingError, match="deep"):
+            ast_parser.parse_file(path)
+
     def test_parse_with_astroid_sets_dotted_package_name(self, ast_parser, tmp_path):
         package = tmp_path / "pkg"
         package.mkdir()
@@ -216,7 +247,7 @@ class TestASTParser:
 
         tree = ast_parser.parse_with_astroid(module_path, project_root=tmp_path)
 
-        assert tree.name == "pkg.consumer"
+        assert tree.name == "src.pkg.consumer"
 
     def test_extract_functions_includes_async_functions(self, ast_parser, tmp_path):
         file_path = tmp_path / "async_mod.py"

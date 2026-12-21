@@ -286,6 +286,58 @@ class TestSourceEncoding:
 
 
 class TestDocstringLines:
+    def test_decorated_functions_and_classes_include_decorator_lines(self, analyze):
+        module = analyze("""\
+            @decorate()
+            def f():
+                return 1
+
+            @decorate()
+            class C:
+                pass
+            """)
+        function = _func(module, "f")
+        cls = _cls(module, "C")
+        assert function.line_start == 1 and function.length == 3
+        assert cls.line_start == 5 and cls.length == 3
+        for entity in (function, cls):
+            assert entity.length == sum(
+                (
+                    entity.source_lines_of_code,
+                    entity.docstring_sloc,
+                    entity.comment_sloc,
+                    entity.blank_lines_count,
+                )
+            )
+
+    def test_module_counts_nested_docstrings_and_string_literal_lines(self, analyze):
+        mod = analyze('''\
+            """Module docs."""
+            class C:
+                """Class docs."""
+                def f(self):
+                    """Method docs."""
+                    text = """
+                    # string text
+
+                    """
+                    return text
+            # trailing comment
+
+            ''')
+        assert mod.docstring_sloc == 3
+        assert mod.source_lines_of_code == 7
+        assert mod.comment_sloc == 1
+        assert mod.blank_lines_count == 1
+        assert mod.length == sum(
+            (mod.docstring_sloc, mod.source_lines_of_code, mod.comment_sloc, mod.blank_lines_count)
+        )
+
+    def test_comment_only_module_uses_full_physical_file_range(self, analyze):
+        mod = analyze("# c1\n# c2\n\n# c3\n")
+        assert (mod.line_start, mod.line_end) == (1, 4)
+        assert (mod.comment_sloc, mod.blank_lines_count, mod.source_lines_of_code) == (3, 1, 0)
+
     def test_blank_lines_inside_docstring_are_not_double_counted(self, analyze):
         mod = analyze(
             '''\
@@ -335,7 +387,7 @@ class TestDocstringLines:
         )
         total = mod.source_lines_of_code + mod.docstring_sloc + mod.comment_sloc
         assert total + mod.blank_lines_count == mod.length
-        assert mod.docstring_sloc == 4
+        assert mod.docstring_sloc == 8
         assert _cls(mod, "C").docstring_sloc == 4
 
     def test_count_source_lines_skips_docstring_range(self):

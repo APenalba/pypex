@@ -21,14 +21,14 @@ from pypex.parser._astroid_helpers import (
     CallResolver,
     FunctionBodyStats,
     FunctionNode,
+    SourceLineClassifier,
+    all_docstring_lines,
     base_class_qnames,
     class_attributes,
     class_trait_fields,
-    count_source_lines,
     decorator_parts,
     decorator_qname,
     defined_instance_attributes,
-    docstring_line_count,
     docstring_text,
     function_signature_fields,
     future_imports,
@@ -62,8 +62,6 @@ class AstroidNodeVisitor:
         module_node: Nodo raíz del módulo Astroid
         file_path: Ruta al archivo siendo analizado
         source_lines_cache: Cache de líneas de código fuente
-        all_functions_in_module: Lista de todas las funciones encontradas
-        all_classes_in_module: Lista de todas las clases encontradas
         all_imports_in_module: Lista de todas las importaciones encontradas
         module_call_graph: Grafo de llamadas a nivel de módulo
     """
@@ -90,39 +88,23 @@ class AstroidNodeVisitor:
                 logger.error(f"Failed to cache source lines for {self.file_path}: {e}")
                 self.source_lines_cache = None
 
-        self.all_functions_in_module: list[
-            astroid_nodes.FunctionDef | astroid_nodes.AsyncFunctionDef | astroid_nodes.Lambda
-        ] = []
-        self.all_classes_in_module: list[astroid_nodes.ClassDef] = []
         self.all_imports_in_module: list[astroid_nodes.Import | astroid_nodes.ImportFrom] = []
-        self.module_call_graph: dict[str, set[str]] = {}
+        self.module_call_graph: dict[int, set[str]] = {}
+        source_lines = self.source_lines_cache or []
+        self.line_classifier = SourceLineClassifier(
+            source_lines, docstring_lines=all_docstring_lines(module_node)
+        )
 
     def _read_lines_from_cache(self, start_line: int, end_line: int) -> list[str]:
         if not self.source_lines_cache:
             return []
-        s_idx = max(0, start_line - 1)
-        e_idx = min(len(self.source_lines_cache), end_line)
-        if s_idx >= e_idx:
-            return []
-        return self.source_lines_cache[s_idx:e_idx]
+        start = max(0, start_line - 1)
+        end = min(len(self.source_lines_cache), end_line)
+        return [] if start >= end else self.source_lines_cache[start:end]
 
     def analyze(self) -> Module:
         """Analiza el módulo Astroid y crea la entidad Module completa."""
         logger.debug("Iniciando análisis completo del módulo con Astroid")
-
-        self.all_functions_in_module = list(
-            self.module_node.nodes_of_class(
-                (
-                    astroid_nodes.FunctionDef,
-                    astroid_nodes.AsyncFunctionDef,
-                    astroid_nodes.Lambda,
-                )
-            )
-        )
-        logger.debug(f"Encontradas {len(self.all_functions_in_module)} funciones en el módulo")
-
-        self.all_classes_in_module = list(self.module_node.nodes_of_class(astroid_nodes.ClassDef))
-        logger.debug(f"Encontradas {len(self.all_classes_in_module)} clases en el módulo")
 
         self.all_imports_in_module = list(
             self.module_node.nodes_of_class((astroid_nodes.Import, astroid_nodes.ImportFrom))
@@ -143,19 +125,26 @@ class AstroidNodeVisitor:
     def _build_module_call_graph(self) -> None:
         resolver = CallResolver.for_module(self.module_node, self.file_path)
         for func_node in self.module_node.nodes_of_class(
-            (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef)
+            (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef, astroid_nodes.Lambda)
         ):
-            q_name = func_node.qname()
-            callees = self.module_call_graph.setdefault(q_name, set())
-            for call_node in func_node.nodes_of_class(
-                astroid_nodes.Call, skip_klass=CALL_GRAPH_SKIP_NODES
-            ):
-                try:
-                    resolver.add_call_targets(call_node, callees)
-                except Exception as e:
-                    logger.debug(
-                        f"Could not process call in {q_name}: {call_node.func.as_string()} due to {e}"
-                    )
+            q_name = func_node.qname() if hasattr(func_node, "qname") else "<lambda>"
+            callees = self.module_call_graph.setdefault(id(func_node), set())
+            # Start at the body so defaults, annotations, and decorators are excluded.
+            body = getattr(func_node, "body", None)
+            body_nodes = body if isinstance(body, list) else [body]
+            for statement in body_nodes:
+                if statement is None or isinstance(statement, CALL_GRAPH_SKIP_NODES):
+                    continue
+                calls = ([statement] if isinstance(statement, astroid_nodes.Call) else []) + list(
+                    statement.nodes_of_class(astroid_nodes.Call, skip_klass=CALL_GRAPH_SKIP_NODES)
+                )
+                for call_node in calls:
+                    try:
+                        resolver.add_call_targets(call_node, callees)
+                    except Exception as e:
+                        logger.debug(
+                            f"Could not process call in {q_name}: {call_node.func.as_string()} due to {e}"
+                        )
 
     def _get_line_number(
         self,
@@ -175,50 +164,48 @@ class AstroidNodeVisitor:
             line = default if inherited is None else inherited
         return line
 
-    def _entity_source_lines(self, node: astroid_nodes.NodeNG) -> list[str]:
-        """Líneas de código de la entidad (de su ``source`` o de la cache del archivo)."""
-        node_source = getattr(node, "source", None)
-        if isinstance(node_source, str):
-            return node_source.splitlines()
-        if not self.source_lines_cache:
-            return []
-        start_line = self._get_line_number(node, "fromlineno", 1)
-        end_line = self._get_line_number(node, "tolineno", start_line)
-        return self._read_lines_from_cache(start_line, end_line)
-
     def _analyze_code_block_lines(
         self,
         entity_node: astroid_nodes.NodeNG,
-        entity_docstring_node: astroid_nodes.Const | None,
     ) -> dict[str, int]:
-        docstring_lines = range(0)
-        if entity_docstring_node and isinstance(entity_docstring_node.value, str):
-            docstring_lines = range(
-                self._get_line_number(entity_docstring_node, "lineno", -1),
-                self._get_line_number(entity_docstring_node, "end_lineno", -1) + 1,
+        start = self._entity_line_start(entity_node)
+        end = self._get_line_number(entity_node, "tolineno", start)
+        if isinstance(entity_node, astroid_nodes.Module):
+            start = 1 if self.source_lines_cache else 0
+            end = len(self.source_lines_cache or [])
+        counts = self.line_classifier.count(start, end)
+        return {
+            key: counts[key]
+            for key in (
+                "docstring_sloc",
+                "source_lines_of_code",
+                "comment_sloc",
+                "blank_lines_count",
             )
-        docstring_sloc = docstring_line_count(entity_docstring_node, docstring_lines)
+        }
 
-        counts = count_source_lines(
-            self._entity_source_lines(entity_node),
-            self._get_line_number(entity_node, "fromlineno", 1),
-            docstring_lines,
-        )
-        return {"docstring_sloc": docstring_sloc, **counts}
+    def _entity_line_start(self, node: astroid_nodes.NodeNG) -> int:
+        start = self._get_line_number(node, "fromlineno", self._get_line_number(node, "lineno", 1))
+        decorators = getattr(node, "decorators", None)
+        if decorators:
+            start = min(
+                start, *(self._get_line_number(item, "lineno", start) for item in decorators.nodes)
+            )
+        return start
 
     def _entity_fields(
         self, node: FunctionNode | astroid_nodes.ClassDef, default_start: int = 0
     ) -> dict[str, Any]:
         """Campos comunes de funciones y clases: posición, líneas de código y docstring."""
-        start_line = self._get_line_number(node, "lineno", default_start)
+        start_line = self._entity_line_start(node)
         docstring_node = getattr(node, "doc_node", None)
         return {
             "line_start": start_line,
-            "line_end": self._get_line_number(node, "end_lineno", start_line),
+            "line_end": self._get_line_number(node, "tolineno", start_line),
             "source_file": self.file_path,
             "docstring": docstring_text(docstring_node),
             "astroid_node": node,
-            **self._analyze_code_block_lines(node, docstring_node),
+            **self._analyze_code_block_lines(node),
         }
 
     def _create_decorator_entity(self, expr_node: astroid_nodes.NodeNG) -> DecoratorEntity:
@@ -243,10 +230,8 @@ class AstroidNodeVisitor:
         return [self._create_decorator_entity(dec_node) for dec_node in decorators.nodes]
 
     def _function_calls(self, func_node: FunctionNode) -> set[str]:
-        """Llamadas de la función según el grafo del módulo (las lambdas no tienen entrada)."""
-        if isinstance(func_node, astroid_nodes.Lambda) or not hasattr(func_node, "qname"):
-            return set()
-        return self.module_call_graph.get(func_node.qname(), set())
+        """Llamadas asociadas a la identidad del nodo de función, incluidas lambdas."""
+        return self.module_call_graph.get(id(func_node), set())
 
     def _create_function_entity(
         self, func_node: FunctionNode, parent_class_qname: str | None = None
@@ -260,7 +245,21 @@ class AstroidNodeVisitor:
             **FunctionBodyStats.scan(func_node).function_fields(func_node),
             decorators=self._create_decorators(func_node),
             calls=self._function_calls(func_node),
+            **self._function_nested_members(func_node),
         )
+
+    def _function_nested_members(self, func_node: FunctionNode) -> dict[str, Any]:
+        nested_functions: list[Function] = []
+        inner_classes: list[Class] = []
+        if isinstance(func_node, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef)):
+            for stmt in iter_scope_statements(func_node.body):
+                if isinstance(stmt, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef)):
+                    nested_functions.append(
+                        self._create_function_entity(stmt, parent_class_qname=None)
+                    )
+                elif isinstance(stmt, astroid_nodes.ClassDef):
+                    inner_classes.append(self._create_class_entity(stmt))
+        return {"nested_functions": nested_functions, "inner_classes": inner_classes}
 
     def _class_content_fields(self, cls_node: astroid_nodes.ClassDef) -> dict[str, Any]:
         """Campos de ``Class`` que describen sus miembros, bases y rasgos."""
@@ -317,6 +316,12 @@ class AstroidNodeVisitor:
                 )
             elif isinstance(stmt, astroid_nodes.ClassDef):
                 inner_classes_list.append(self._create_class_entity(stmt))
+            elif isinstance(stmt, (astroid_nodes.Assign, astroid_nodes.AnnAssign)):
+                lambda_method = self._create_named_lambda_entity(stmt)
+                if lambda_method is not None:
+                    lambda_method.parent_class = cls_node.qname()
+                    lambda_method.is_method = True
+                    methods_list.append(lambda_method)
         return methods_list, inner_classes_list
 
     def _module_content_fields(self) -> dict[str, Any]:
@@ -344,7 +349,7 @@ class AstroidNodeVisitor:
             "shebang": self._shebang(),
             "is_package_init": self.file_path.name == "__init__.py" if self.file_path else False,
             "has_main_block": has_main_block(self.module_node),
-            **self._analyze_code_block_lines(self.module_node, docstring_node),
+            **self._analyze_code_block_lines(self.module_node),
         }
 
     def _create_module_entity(self) -> Module:
@@ -438,8 +443,7 @@ class AstroidNodeVisitor:
 
     def _module_line_range(self) -> tuple[int, int]:
         """Líneas de inicio y fin del módulo (``tolineno`` cubre el archivo completo)."""
+        if self.source_lines_cache is not None:
+            return (1 if self.source_lines_cache else 0), len(self.source_lines_cache)
         start_line = self._get_line_number(self.module_node, "fromlineno", 1)
-        end_line = self._get_line_number(self.module_node, "tolineno", start_line)
-        if self.source_lines_cache and end_line <= 1:
-            end_line = len(self.source_lines_cache)
-        return start_line, end_line
+        return start_line, self._get_line_number(self.module_node, "tolineno", start_line)

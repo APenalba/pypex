@@ -124,6 +124,8 @@ class Function(CodeEntity):
 
     calls: set[str] = field(default_factory=set)
     local_variables: set[str] = field(default_factory=set)
+    nested_functions: list["Function"] = field(default_factory=list)
+    inner_classes: list["Class"] = field(default_factory=list)
 
     yield_expressions_count: int = 0
     assert_statements_count: int = 0
@@ -251,7 +253,13 @@ class _ModuleContext:
         """Obtiene un conjunto de nombres de módulos de los que este módulo depende."""
         deps = set()
         for imp in self.imports:
-            deps.add(imp.module)
+            module = imp.module
+            if imp.level:
+                # Preserve the relative import spelling without inventing an empty
+                # dependency for ``from . import sibling``.
+                module = "." * imp.level + module
+            if module:
+                deps.add(module)
         return deps
 
 
