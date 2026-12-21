@@ -9,6 +9,7 @@ import textwrap
 import astroid
 import pytest
 
+from pypex.metrics.base import InvalidEntityError
 from pypex.metrics.coupling.advanced_coupling import AdvancedCouplingMetric
 from pypex.metrics.thresholds import get_threshold_config
 from pypex.parser.astroid_visitor import AstroidNodeVisitor
@@ -145,6 +146,61 @@ class TestAdvancedCouplingClasses:
         assert result["external_classes_used"] >= 3.0  # Clases externas referenciadas
         assert result["external_methods_called"] >= 4.0  # Métodos externos llamados
 
+    def test_unresolved_calls_count_but_self_calls_do_not(self):
+        cls = (
+            AstroidNodeVisitor(
+                astroid.parse(
+                    textwrap.dedent(
+                        """
+                    class Checkout:
+                        def run(self, data, repo):
+                            order = Order(data)
+                            repo.save(order)
+                            self.helper()
+                        def helper(self):
+                            return None
+                    """
+                    ),
+                    module_name="checkout",
+                ),
+                "",
+            )
+            .analyze()
+            .classes[0]
+        )
+        result = self.metric.calculate_class(cls)
+        assert result["external_methods_called"] == 2.0  # Order y repo.save
+        assert result["rfc"] == 4.0  # dos métodos propios y dos llamadas externas
+        assert result["mpc"] == 0.0  # repo es un parámetro local; Order no se infiere como clase
+        assert result["cbo"] == 0.0
+
+    def test_calls_in_nested_function_are_not_in_enclosing_class_metrics(self):
+        cls = (
+            AstroidNodeVisitor(
+                astroid.parse(
+                    textwrap.dedent(
+                        """
+                    class Checkout:
+                        def run(self):
+                            def nested():
+                                Hidden(data).save()
+                                return vendor.fetch()
+                            return None
+                    """
+                    ),
+                    module_name="checkout",
+                ),
+                "",
+            )
+            .analyze()
+            .classes[0]
+        )
+        result = self.metric.calculate_class(cls)
+        assert result["external_methods_called"] == 0.0
+        assert result["rfc"] == 1.0
+        assert result["mpc"] == 0.0
+        assert result["cbo"] == 0.0
+
     def test_class_with_mixed_coupling(self):
         """Test clase con herencia y llamadas externas."""
         cls = self.factory.create_class_with_methods(
@@ -219,7 +275,7 @@ class TestAdvancedCouplingModules:
         assert result["ce"] == 0.0  # Sin imports
         assert result["instability"] == 0.0  # Sin dependencias
         assert result["abstractness"] == 0.0  # Sin clases
-        assert result["distance_main_sequence"] == 1.0  # |0 + 0 - 1| = 1
+        assert result["distance_main_sequence"] == 0.0  # Sin acoplamientos, D no aplica
         assert result["total_classes"] == 0.0
         assert result["abstract_classes"] == 0.0
         assert result["imports_count"] == 0.0
@@ -446,7 +502,7 @@ class TestAdvancedCouplingEdgeCases:
         # Verificar que no hay división por cero
         assert result["instability"] == 0.0  # Ca=0, Ce=0
         assert result["abstractness"] == 0.0  # Sin clases
-        assert result["distance_main_sequence"] == 1.0  # |0 + 0 - 1|
+        assert result["distance_main_sequence"] == 0.0  # Sin acoplamientos, D no aplica
 
     def test_get_aggregated_value_different_entities(self):
         """Test get_aggregated_value para diferentes tipos de entidades."""
@@ -468,8 +524,8 @@ class TestAdvancedCouplingEdgeCases:
 
         # Proyecto
         project = self.factory.create_project_with_modules("test_project")
-        aggregated_project = self.metric.get_aggregated_value(project)
-        assert aggregated_project >= 0.0  # Promedio de distancia
+        with pytest.raises(InvalidEntityError):
+            self.metric.get_aggregated_value(project)
 
 
 class TestAdvancedCouplingIntegration:
@@ -586,6 +642,72 @@ def _method(name: str, calls: set[str], local_variables: set[str] | None = None)
         local_variables=local_variables if local_variables is not None else {"self"},
         parent_class="/abs/mod.py.Svc",
     )
+
+
+def test_ast_call_targets_count_classes_but_not_module_functions_as_cbo():
+    cls = _parse_class(
+        """
+        class A:
+            def f(self): pass
+        class B: pass
+        class C: pass
+        class D: pass
+        class E: pass
+        def helper(): pass
+        class OnlyOneDep:
+            def run(self):
+                a = A()
+                a.f()
+                helper()
+        class FiveDeps:
+            def run(self):
+                A(); B(); C(); D(); E()
+        class Injected:
+            def run(self):
+                self.repo.save(object())
+        """,
+        "OnlyOneDep",
+    )
+    metric = AdvancedCouplingMetric()
+    only_one = metric.calculate_class(cls)
+    assert only_one["cbo"] == 1.0
+    assert only_one["rfc"] == 4.0  # run + A + a.f + helper
+    assert only_one["mpc"] == 1.0  # a.f
+    all_cls = _parse_class(
+        """
+        class A: pass
+        class B: pass
+        class C: pass
+        class D: pass
+        class E: pass
+        class FiveDeps:
+            def run(self):
+                A(); B(); C(); D(); E()
+        """,
+        "FiveDeps",
+    )
+    assert metric.calculate_class(all_cls)["cbo"] == 5.0
+    injected = _parse_class(
+        "class Injected:\n def run(self): self.repo.save(object())",
+        "Injected",
+    )
+    injected_result = metric.calculate_class(injected)
+    assert injected_result["cbo"] == 1.0
+    assert injected_result["mpc"] == 1.0
+    assert injected_result["rfc"] >= 2.0
+
+
+def test_module_coupling_recurses_into_inner_classes_and_zero_ce_abstractness():
+    module_node = astroid.parse(
+        "from abc import ABC, abstractmethod\n"
+        "class Outer:\n class Inner(ABC):\n  @abstractmethod\n  def go(self): ...\n"
+    )
+    module = AstroidNodeVisitor(module_node, "").analyze()
+    module.imports = []
+    result = AdvancedCouplingMetric().calculate_module(module)
+    assert result["total_classes"] == 2.0
+    assert result["abstract_classes"] == 1.0
+    assert result["distance_main_sequence"] == 0.0
 
 
 class TestOwnClassCalls:
@@ -840,6 +962,14 @@ class TestDistanceInterpretation:
             self.metric.get_thresholds_for_entity("module") == self.metric.get_distance_thresholds()
         )
 
+    def test_module_threshold_lookup_honors_explicit_profile_without_mutating_global(self):
+        config = get_threshold_config()
+        config.set_active_profile("permissive")
+        active_before = config.active_profile
+        strict = self.metric.get_thresholds_for_entity("module", profile="strict")
+        assert strict == pytest.approx({"low": 0.14, "medium": 0.28, "high": 0.49})
+        assert config.active_profile == active_before
+
     @pytest.mark.parametrize(
         ("distance", "expected"),
         [
@@ -878,6 +1008,141 @@ class TestDistanceInterpretation:
             assert self.metric.interpret_distance(0.25) == "Baja"  # 0.2 * 1.5 = 0.3
         finally:
             config.set_active_profile(previous)
+
+
+def test_inferred_bound_method_calls_count_in_cbo_rfc_and_mpc(tmp_path):
+    """Las llamadas a métodos sobre instancias inferidas (BoundMethod) cuentan en CBO/RFC/MPC."""
+    from pypex.core.analyzer import Analyzer
+    from pypex.core.file_processor import FileProcessor
+    from pypex.parser.ast_parser import ASTParser
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "repo.py").write_text(
+        textwrap.dedent(
+            """
+            class Repo:
+                def save(self, item):
+                    return item
+
+                def load(self):
+                    return []
+
+
+            def make_repo():
+                return Repo()
+            """
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "svc.py").write_text(
+        textwrap.dedent(
+            """
+            from pkg.repo import Repo, make_repo
+
+
+            class Service2:
+                def __init__(self):
+                    self.repo = Repo()
+
+                def process(self, item):
+                    self.repo.save(item)
+                    self.repo.load()
+
+
+            class Factory:
+                def run(self):
+                    r = make_repo()
+                    r.save(1)
+                    r.load()
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    result = Analyzer(ASTParser(), FileProcessor()).analyze(str(pkg))
+    svc_file = next(fr for fk, fr in result.files.items() if fk.endswith("svc.py"))
+    by_name = {e.name: e.metrics.metrics["advanced_coupling"] for e in svc_file.entities}
+
+    assert by_name["Service2"]["cbo"] == 1.0
+    assert by_name["Service2"]["rfc"] == 5.0
+    assert by_name["Service2"]["mpc"] == 2.0
+
+    assert by_name["Factory"]["cbo"] == 1.0
+    assert by_name["Factory"]["rfc"] == 4.0
+    assert by_name["Factory"]["mpc"] == 2.0
+
+
+def test_super_to_grandparent_does_not_add_extra_cbo():
+    """``super().m()`` a un abuelo del MRO no añade CBO adicional sobre la herencia directa."""
+    cls = _parse_class(
+        """
+        class GrandBase:
+            def gfoo(self):
+                return 1
+
+        class Mid(GrandBase):
+            pass
+
+        class GrandSuper(Mid):
+            def a(self):
+                return super().gfoo()
+
+            def b(self):
+                return self.gfoo()
+        """,
+        "GrandSuper",
+    )
+    result = AdvancedCouplingMetric().calculate_class(cls)
+    assert result["cbo"] == 1.0
+    assert result["external_classes_used"] == 0.0
+    assert result["mpc"] == 1.0
+    assert result["rfc"] == 3.0
+
+
+def test_none_default_callback_parameter_still_counts_in_rfc():
+    """``def go(self, cb=None): cb()`` cuenta en RFC sin descartarse como ``builtins.NoneType``."""
+    cls = _parse_class(
+        """
+        class Runner:
+            def go(self, cb=None):
+                "foo".strip()
+                return cb()
+        """,
+        "Runner",
+    )
+    result = AdvancedCouplingMetric().calculate_class(cls)
+    assert result["cbo"] == 0.0
+    assert result["mpc"] == 0.0
+    assert result["external_methods_called"] == 1.0
+    assert result["rfc"] == 2.0
+
+
+def test_rfc_deduplicates_same_inferred_method_across_different_receivers():
+    """``self.r.load()`` y ``r = self.r; r.load()`` resuelven al mismo método en RFC."""
+    cls = _parse_class(
+        """
+        class Repo:
+            def load(self):
+                return []
+
+        class Svc:
+            def __init__(self):
+                self.r = Repo()
+
+            def run(self):
+                self.r.load()
+                r = self.r
+                r.load()
+        """,
+        "Svc",
+    )
+    result = AdvancedCouplingMetric().calculate_class(cls)
+    assert result["cbo"] == 1.0
+    assert result["external_methods_called"] == 2.0  # Repo + Repo.load (deduplicado)
+    assert result["rfc"] == 4.0  # __init__, run, Repo, Repo.load
+    assert result["mpc"] == 2.0  # dos envíos de mensaje (self.r.load y r.load)
 
 
 if __name__ == "__main__":

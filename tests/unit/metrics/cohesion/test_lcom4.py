@@ -613,7 +613,7 @@ class TestLCOM4Integration:
 
         # Verificar que el resultado es razonable
         assert result["lcom4"] >= 1.0
-        assert result["total_methods"] == 5
+        assert result["total_methods"] == 4
         assert result["connected_components"] >= 1
 
         # Verificar interpretación
@@ -1111,7 +1111,7 @@ class TestLCOM4StaticMethods:
         )
         result = self.metric.calculate_class(cls)
         assert result["lcom4"] == 1.0
-        assert result["total_methods"] == 2
+        assert result["total_methods"] == 1
 
     def test_class_with_only_static_methods_has_no_methods(self):
         cls = _parse_class(
@@ -1453,7 +1453,7 @@ class TestLCOM4AbstractMethods:
         result = self.metric.calculate_class(cls)
         # Antes: {__init__, describe}, {a}, {b}, {c} -> 4
         assert result["lcom4"] == 1.0
-        assert result["total_methods"] == 2
+        assert result["total_methods"] == 1
 
     def test_abstract_hook_still_connects_template_methods(self):
         cls = _parse_class(
@@ -1556,6 +1556,101 @@ class TestAbstractMethodHelpers:
 
     def test_is_stub_function_without_ast(self):
         assert is_stub_function(Function(name="f")) is False
+
+
+class TestLCOM4ProtocolAndComprehensionRegressions:
+    """Regresiones de asyncio.Protocol, typing.Protocol[T] y sombreado en comprensiones."""
+
+    def setup_method(self):
+        self.metric = LCOM4()
+
+    def test_asyncio_protocol_is_not_treated_as_typing_interface(self):
+        cls = _parse_class(
+            """
+            import asyncio
+
+            class MyConn(asyncio.Protocol):
+                def connection_made(self, t):
+                    self.t = t
+                def eof_received(self):
+                    pass
+                def data_received(self, d):
+                    self.buf = d
+            """,
+            "MyConn",
+        )
+        assert self.metric.calculate_class(cls)["lcom4"] == 3.0
+
+    def test_user_class_named_protocol_is_not_treated_as_typing_interface(self):
+        cls = _parse_class(
+            """
+            class Protocol:
+                pass
+
+            class Impl(Protocol):
+                def a(self):
+                    self.x = 1
+                def b(self):
+                    pass
+                def c(self):
+                    self.y = 2
+            """,
+            "Impl",
+        )
+        assert self.metric.calculate_class(cls)["lcom4"] == 3.0
+
+    def test_subscripted_typing_protocol_is_still_an_interface(self):
+        cls = _parse_class(
+            """
+            from typing import Protocol, TypeVar
+
+            T = TypeVar("T")
+
+            class GenericPort(Protocol[T]):
+                def read(self) -> T: ...
+                def write(self, item: T) -> None: ...
+            """,
+            "GenericPort",
+        )
+        assert self.metric.calculate_class(cls)["lcom4"] == 0.0
+
+    def test_comprehension_target_shadowing_self_does_not_connect_methods(self):
+        cls = _parse_class(
+            """
+            class ShadowComp:
+                def a(self, items):
+                    return [self.shared for self in items]
+                def b(self):
+                    return self.shared
+            """,
+            "ShadowComp",
+        )
+        assert self.metric.calculate_class(cls)["lcom4"] == 2.0
+
+    def test_comprehension_outer_iter_still_reads_enclosing_self(self):
+        cls = _parse_class(
+            """
+            class OuterIterComp:
+                def a(self):
+                    return [self.x for self in self.items]
+                def b(self):
+                    return len(self.items)
+            """,
+            "OuterIterComp",
+        )
+        assert self.metric.calculate_class(cls)["lcom4"] == 1.0
+
+    def test_lambda_class_attribute_does_not_crash_lcom4(self):
+        cls = _parse_class(
+            """
+            class WithLambdaMethod:
+                m = lambda self: self.x
+                def real(self):
+                    return self.x
+            """,
+            "WithLambdaMethod",
+        )
+        assert self.metric.calculate_class(cls)["lcom4"] == 1.0
 
 
 if __name__ == "__main__":

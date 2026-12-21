@@ -41,7 +41,7 @@ class TestPropertyConnections:
         # describe solo accede a la propiedad: sin la arista quedaba aislado (LCOM4 = 2)
         assert result["lcom4"] == 1.0
         assert result["method_connections"] == 1.0
-        assert result["attribute_connections"] == 1.0  # __init__ y fahrenheit por _celsius
+        assert result["attribute_connections"] == 0.0  # __init__ se excluye del grafo
 
     def test_property_setter_assignment_connects(self):
         cls = _class(
@@ -120,8 +120,8 @@ class TestUniquePairs:
             "Rect",
         )
         result = self.metric.calculate_class(cls)
-        # 3 pares distintos aunque compartan 2 atributos (antes 6)
-        assert result["attribute_connections"] == 3.0
+        # Solo area y perimeter participan; comparten ambos atributos, un par.
+        assert result["attribute_connections"] == 1.0
 
     def test_duplicate_definitions_do_not_create_self_pairs(self):
         method_a = Function(name="a", parent_class="C")
@@ -153,16 +153,114 @@ class TestSingleWalkPerMethod:
             "C",
         )
         walked: list[str] = []
-        original = lcom4_module._receiver_attributes
+        original = lcom4_module._receiver_attributes_scoped
 
         def counting(node, receiver):
             walked.append(node.name)
             return original(node, receiver)
 
-        monkeypatch.setattr(lcom4_module, "_receiver_attributes", counting)
+        monkeypatch.setattr(lcom4_module, "_receiver_attributes_scoped", counting)
         result = LCOM4().calculate_class(cls)
         assert result["lcom4"] == 1.0
-        assert sorted(walked) == ["__init__", "a", "b"]
+        assert sorted(walked) == ["a", "b"]
+
+
+def test_documented_example_excludes_constructor_as_hub():
+    cls = _class(
+        """
+        class EjemploClase:
+            def __init__(self):
+                self.attr1 = 0
+                self.attr2 = 0
+            def metodo_a(self):
+                return self.attr1 * 2
+            def metodo_b(self):
+                return self.attr1 + 1
+            def metodo_c(self):
+                return self.attr2 + 1
+        """,
+        "EjemploClase",
+    )
+    assert LCOM4().calculate_class(cls)["lcom4"] == 2.0
+
+
+def test_receiver_scoping_counts_closures_but_not_shadowing_parameters():
+    cls = _class(
+        """
+        class C:
+            def first(self):
+                ignored = lambda self: self.shadowed
+                def also_ignored(self):
+                    return self.shadowed
+                def closure():
+                    return self.shared
+                return lambda: self.shared
+            def second(this):
+                return this.shared
+        """,
+        "C",
+    )
+    metric = LCOM4()
+    assert metric._extract_accessed_attributes_from_ast(cls.methods[0]) == {"shared"}
+    assert metric.calculate_class(cls)["attribute_connections"] == 1.0
+
+
+def test_classmethod_actual_receiver_and_class_attribute_access():
+    cls = _class(
+        """
+        class C:
+            CACHE = {}
+            @classmethod
+            def first(mcs):
+                return mcs.CACHE
+            @classmethod
+            def second(cls):
+                return C.CACHE
+        """,
+        "C",
+    )
+    metric = LCOM4()
+    assert metric._extract_accessed_attributes_from_ast(cls.methods[0]) == {"CACHE"}
+    assert metric._extract_method_name("self.second", cls, cls.methods[0]) is None
+    assert metric._extract_method_name("mcs.second", cls, cls.methods[0]) == "second"
+    assert metric.calculate_class(cls)["attribute_connections"] == 1.0
+
+
+def test_nested_closure_inside_varargs_method_is_safe_and_connected():
+    cls = _class(
+        """
+        class C:
+            def first(self, *args, **kwargs):
+                def inner():
+                    return self.shared
+                return inner()
+            def second(this):
+                return this.shared
+        """,
+        "C",
+    )
+    result = LCOM4().calculate_class(cls)
+    assert result["attribute_connections"] == 1.0
+    assert result["lcom4"] == 1.0
+
+
+def test_nested_parameter_shadowing_self_keeps_class_attribute_access():
+    cls = _class(
+        """
+        class MyClass:
+            SHARED = 1
+            def first(self):
+                def inner(self):
+                    return MyClass.SHARED
+                return inner(None)
+            def second(this):
+                return MyClass.SHARED
+        """,
+        "MyClass",
+    )
+    metric = LCOM4()
+    assert metric._extract_accessed_attributes_from_ast(cls.methods[0]) == {"SHARED"}
+    assert metric.calculate_class(cls)["attribute_connections"] == 1.0
 
 
 class TestProtocolIsInterface:

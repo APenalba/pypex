@@ -5,12 +5,19 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from pypex.metrics._ast_utils import is_interface_class
+import astroid
+from astroid import nodes as astroid_nodes
+
+from pypex.metrics._ast_utils import (
+    is_interface_class,
+    iter_module_classes,
+    non_overload_methods,
+    walk_function_body,
+)
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.metrics.thresholds import get_threshold_config, level_for_value
 from pypex.parser.code_entities import (
     Class,
-    CodeEntity,
     Function,
     Import,
     Module,
@@ -81,6 +88,165 @@ def _external_receiver(call: str, local_variables: Iterable[str]) -> str | None:
         return ".".join(target.split(".", 2)[:2])
     is_local_or_stdlib = root in local_variables or root in _STDLIB_MODULES
     return None if is_local_or_stdlib else target
+
+
+def _class_qname(node: object) -> str | None:
+    """Nombre cualificado de una ``ClassDef`` o de la clase de una ``Instance``."""
+    if isinstance(node, astroid_nodes.Const):
+        return None
+    if isinstance(node, astroid.Instance):
+        node = getattr(node, "_proxied", None)
+    if isinstance(node, astroid_nodes.ClassDef):
+        qname = node.qname()
+        return qname if isinstance(qname, str) else None
+    return None
+
+
+def _inferred_class_name(inferred: object) -> str | None:
+    """Class dependency for an inferred class, bound/unbound method, or callable instance."""
+    direct = _class_qname(inferred)
+    if direct is not None:
+        return direct
+    if isinstance(inferred, astroid.BoundMethod):
+        bound_qname = _class_qname(getattr(inferred, "bound", None))
+        if bound_qname is not None:
+            return bound_qname
+        return _inferred_class_name(getattr(inferred, "_proxied", None))
+    if isinstance(inferred, astroid.UnboundMethod):
+        return _inferred_class_name(getattr(inferred, "_proxied", None))
+    if isinstance(inferred, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef)):
+        return _class_qname(inferred.parent)
+    return None
+
+
+def _infer_call_targets(call_node: astroid_nodes.Call) -> tuple[list[object], bool]:
+    """Infiere los posibles destinos de una llamada, devolviendo ``(nodos, falló)``."""
+    try:
+        return list(call_node.func.infer()), False
+    except Exception:
+        return [], True
+
+
+def _is_module_function_target(inferred_nodes: list[object]) -> bool:
+    """Indica si algún destino inferido es una función definida a nivel de módulo."""
+    return any(
+        isinstance(item, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef))
+        and isinstance(item.parent, astroid_nodes.Module)
+        for item in inferred_nodes
+    )
+
+
+def _is_builtin_inferred(inferred_nodes: list[object]) -> bool:
+    """Indica si algún destino inferido pertenece al módulo ``builtins``."""
+    for item in inferred_nodes:
+        root_fn = getattr(item, "root", None)
+        if callable(root_fn) and getattr(root_fn(), "name", None) == "builtins":
+            return True
+    return False
+
+
+def _unresolved_receiver(text: str, local_variables: Iterable[str]) -> str | None:
+    """Receptor externo de una llamada no inferida, o None si es local/stdlib/sin receptor."""
+    if "." not in text:
+        return None
+    if text.startswith(("self.", "cls.")):
+        parts = text.split(".")
+        return ".".join(parts[:2]) if len(parts) >= 3 else None
+    receiver = text.rsplit(".", 1)[0]
+    root_name = receiver.split(".", 1)[0]
+    if root_name in local_variables or root_name in _STDLIB_MODULES:
+        return None
+    return receiver
+
+
+def _inferred_call_name(inferred: object) -> str | None:
+    """Nombre cualificado canónico de un destino inferido para deduplicar RFC."""
+    if isinstance(inferred, astroid_nodes.Const):
+        return None
+    if isinstance(inferred, (astroid.BoundMethod, astroid.UnboundMethod)):
+        proxied = getattr(inferred, "_proxied", None)
+        if proxied is not None:
+            qname = proxied.qname()
+            return qname if isinstance(qname, str) else None
+    if isinstance(
+        inferred,
+        (astroid_nodes.ClassDef, astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef),
+    ):
+        qname = inferred.qname()
+        return qname if isinstance(qname, str) else None
+    if isinstance(inferred, astroid.Instance):
+        cls_qname = _class_qname(inferred)
+        return f"{cls_qname}.__call__" if cls_qname is not None else None
+    return None
+
+
+def _record_ast_call(
+    call_node: astroid_nodes.Call,
+    method: Function,
+    own_method_names: set[str],
+    own_prefixes: set[str],
+    names: set[str],
+    classes: set[str],
+) -> int:
+    """Registra una llamada del AST en ``names`` (RFC) y ``classes`` (CBO); devuelve MPC (0 o 1)."""
+    text = call_node.func.as_string()
+    if is_builtin_call(text) or AdvancedCouplingMetric._is_own_class_call(
+        text, own_method_names, own_prefixes
+    ):
+        return 0
+
+    inferred_nodes, inference_failed = _infer_call_targets(call_node)
+    inferred_pair = next(
+        ((item, name) for item in inferred_nodes if (name := _inferred_class_name(item))),
+        None,
+    )
+    if inferred_pair is not None:
+        inferred_item, inferred_class = inferred_pair
+        if inferred_class in own_prefixes or inferred_class.split(".", 1)[0] in _STDLIB_MODULES:
+            return 0
+        names.add(_inferred_call_name(inferred_item) or text)
+        classes.add(inferred_class)
+        return 1 if "." in text else 0
+
+    if _is_builtin_inferred(inferred_nodes):
+        return 0
+    if _is_module_function_target(inferred_nodes):
+        mod_fn = next(
+            (
+                item
+                for item in inferred_nodes
+                if isinstance(item, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef))
+                and isinstance(item.parent, astroid_nodes.Module)
+            ),
+            None,
+        )
+        resolved = _inferred_call_name(mod_fn) if mod_fn is not None else None
+        names.add(resolved or text)
+        return 0
+
+    if inference_failed or not inferred_nodes or "Uninferable" in repr(inferred_nodes):
+        names.add(text)
+        receiver = _unresolved_receiver(text, method.local_variables)
+        if receiver is not None:
+            classes.add(receiver)
+            return 1
+    return 0
+
+
+def _ast_external_calls(
+    method: Function, own_method_names: set[str], own_prefixes: set[str]
+) -> tuple[set[str], set[str], int] | None:
+    """Return RFC names, external class qnames and MPC from an available method AST."""
+    root = method.astroid_node
+    if root is None:
+        return None
+    names: set[str] = set()
+    classes: set[str] = set()
+    mpc = 0
+    for node in walk_function_body(root):
+        if isinstance(node, astroid_nodes.Call):
+            mpc += _record_ast_call(node, method, own_method_names, own_prefixes, names, classes)
+    return names, classes, mpc
 
 
 def _imported_names(imp: Import) -> list[str]:
@@ -277,7 +443,9 @@ def _own_class_prefixes(cls: Class) -> set[str]:
 
 def _martin_metrics(ca: float, ce: float, abstractness: float) -> tuple[float, float]:
     """Inestabilidad I = Ce / (Ca + Ce) y distancia a la secuencia principal |A + I - 1|."""
-    instability = ce / (ca + ce) if ca + ce > 0 else 0.0
+    if ca + ce <= 0:
+        return 0.0, 0.0
+    instability = ce / (ca + ce)
     return instability, abs(abstractness + instability - 1.0)
 
 
@@ -541,10 +709,12 @@ class AdvancedCouplingMetric(BaseMetric):
             return self.interpret_distance(value)
         return super().interpret(value)
 
-    def get_thresholds_for_entity(self, entity_type: str | None = None) -> dict[str, float]:
+    def get_thresholds_for_entity(
+        self, entity_type: str | None = None, profile: str | None = None
+    ) -> dict[str, float]:
         if entity_type in ("module", "módulo", "project", "proyecto"):
-            return self.get_distance_thresholds()
-        return self.get_thresholds()
+            return self.get_distance_thresholds(profile)
+        return get_threshold_config().get_thresholds(self.name, profile=profile)
 
     @staticmethod
     def _is_builtin_call(call: str) -> bool:
@@ -577,24 +747,34 @@ class AdvancedCouplingMetric(BaseMetric):
         """
         logger.debug(f"Calculando acoplamiento avanzado para clase: {cls.name}")
 
-        own_method_names = {m.name for m in cls.methods}
+        methods = non_overload_methods(cls)
+        own_method_names = {m.name for m in methods}
         own_prefixes = _own_class_prefixes(cls)
 
         # `object` es la base implícita de toda clase: no es acoplamiento real
         base_classes_set = {b for b in cls.base_classes if b not in ("object", "builtins.object")}
+        ancestor_classes = set(cls.mro_qnames[1:]) if len(cls.mro_qnames) > 1 else set()
 
-        # CBO: clases base + clases externas referenciadas desde los métodos. RFC: métodos
-        # propios + métodos externos llamados; los builtins (len, print, list.append...)
-        # no amplían la respuesta de la clase.
-        calls = _ExternalCalls(excluded=base_classes_set | own_prefixes)
-        for method in cls.methods:
-            for call in method.calls:
-                if not self._is_internal_call(call, own_method_names, own_prefixes):
-                    calls.add(call, method.local_variables)
+        # CBO: clases base + clases externas referenciadas desde los métodos. Los
+        # ancestros del MRO se excluyen para que ``super().m()`` hacia un abuelo no sume
+        # acoplamiento extra sobre la herencia directa. RFC: métodos propios + métodos
+        # externos llamados; los builtins no amplían la respuesta de la clase.
+        calls = _ExternalCalls(excluded=base_classes_set | ancestor_classes | own_prefixes)
+        for method in methods:
+            ast_calls = _ast_external_calls(method, own_method_names, own_prefixes)
+            if ast_calls is None:
+                for call in method.calls:
+                    if not self._is_internal_call(call, own_method_names, own_prefixes):
+                        calls.add(call, method.local_variables)
+                continue
+            names, classes, mpc = ast_calls
+            calls.methods.update(names)
+            calls.classes.update(name for name in classes if name not in calls.excluded)
+            calls.mpc += mpc
 
         return {
             "cbo": float(len(base_classes_set | calls.classes)),
-            "rfc": float(len(cls.methods) + len(calls.methods)),
+            "rfc": float(len(methods) + len(calls.methods)),
             "mpc": float(calls.mpc),
             "inheritance_coupling": float(len(base_classes_set)),
             "external_classes_used": float(len(calls.classes)),
@@ -631,8 +811,9 @@ class AdvancedCouplingMetric(BaseMetric):
     ) -> dict[str, float]:
         """Ca, Ce (interno y externo), I, A y D de un módulo con sus dependencias."""
         # Abstractness: clases abstractas (incluidos los Protocol) / total de clases
-        total_classes = len(module.classes)
-        abstract_classes = sum(1 for cls in module.classes if is_interface_class(cls))
+        classes = list(iter_module_classes(module))
+        total_classes = len(classes)
+        abstract_classes = sum(1 for cls in classes if is_interface_class(cls))
         abstractness = _mean(abstract_classes, total_classes)
 
         ce = dependencies.efferent
@@ -675,7 +856,7 @@ class AdvancedCouplingMetric(BaseMetric):
     def _class_stats_summary(self, modules: list[Module]) -> dict[str, float]:
         """Medias de CBO, RFC y MPC de todas las clases del proyecto y su número."""
         total_cbo, total_rfc, total_mpc = self._sum_class_metrics(modules)
-        class_count = sum(len(module.classes) for module in modules)
+        class_count = sum(sum(1 for _ in iter_module_classes(module)) for module in modules)
         return {
             "avg_cbo": _mean(total_cbo, class_count),
             "avg_rfc": _mean(total_rfc, class_count),
@@ -713,7 +894,7 @@ class AdvancedCouplingMetric(BaseMetric):
         total_cbo = total_rfc = total_mpc = 0.0
 
         for module in modules:
-            for cls in module.classes:
+            for cls in iter_module_classes(module):
                 class_metrics = self.calculate_class(cls)
                 if class_metrics:
                     total_cbo += class_metrics["cbo"]
@@ -721,27 +902,6 @@ class AdvancedCouplingMetric(BaseMetric):
                     total_mpc += class_metrics["mpc"]
 
         return total_cbo, total_rfc, total_mpc
-
-    def calculate(self, entity: CodeEntity) -> float | dict[str, float] | None:
-        """Calcula las métricas de acoplamiento avanzadas para una entidad específica.
-
-        Args:
-            entity: Entidad de código a analizar.
-
-        Returns:
-            Union[Dict[str, float], None]: Métricas de acoplamiento para la entidad.
-        """
-        if isinstance(entity, Function):
-            return self.calculate_function(entity)
-        elif isinstance(entity, Class):
-            return self.calculate_class(entity)
-        elif isinstance(entity, Module):
-            return self.calculate_module(entity)
-        elif isinstance(entity, Project):
-            return self.calculate_project(entity)
-        else:
-            logger.warning(f"Tipo de entidad no soportado: {type(entity)}")
-            return None
 
     @staticmethod
     def aggregate_result(

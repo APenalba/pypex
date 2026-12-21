@@ -4,10 +4,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+from pypex.metrics._ast_utils import (
+    is_staticmethod,
+    iter_module_classes,
+    non_overload_methods,
+)
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.parser.code_entities import (
     Class,
-    CodeEntity,
     Function,
     Module,
     Project,
@@ -27,7 +31,20 @@ _AGGREGATE_KEYS_BY_ENTITY: dict[str, tuple[str, ...]] = {
 
 def _inheritance_coupling(module: Module) -> int:
     """Número total de clases base de las clases del módulo."""
-    return sum(len(cls.base_classes) for cls in module.classes)
+    return sum(len(cls.base_classes) for cls in iter_module_classes(module))
+
+
+def _is_locally_shadowed(name: str, function: Function) -> bool:
+    """Indica si ``name`` está enlazado localmente en ``function`` (parámetro o variable).
+
+    Si una función recibe un parámetro ``helper`` o asigna ``helper = ...``, una llamada
+    desnuda ``helper()`` se refiere a ese enlace local, no a la función de módulo ``helper``.
+    """
+    params = getattr(function, "parameters", None) or ()
+    if any(getattr(param, "name", None) == name for param in params):
+        return True
+    local_vars = getattr(function, "local_variables", None) or ()
+    return name in local_vars
 
 
 class _Entry(NamedTuple):
@@ -64,15 +81,25 @@ def _collect_entries(modules: list[Module]) -> list[_Entry]:
 
     def add_class(module_id: str, module: Module, cls: Class, prefix: str) -> None:
         class_qualname = f"{prefix}{cls.name}"
-        for method in cls.methods:
+        for method in non_overload_methods(cls):
             add(module_id, module, class_qualname, method)
+            add_nested(method, module_id, module)
         for inner in cls.inner_classes:
             add_class(module_id, module, inner, f"{class_qualname}.")
 
     for module in modules:
         module_id = str(module.path) if module.path else module.name
+
+        def add_nested(
+            function: Function, _module_id: str = module_id, _module: Module = module
+        ) -> None:
+            for nested in function.nested_functions:
+                add(_module_id, _module, None, nested)
+                add_nested(nested, _module_id, _module)
+
         for func in module.functions:
             add(module_id, module, None, func)
+            add_nested(func)
         for cls in module.classes:
             add_class(module_id, module, cls, "")
 
@@ -102,6 +129,8 @@ def _first_parameter(function: Function) -> str | None:
 def _receivers(entry: _Entry) -> set[str]:
     """Nombres con los que un método se refiere a su propia clase (ninguno en funciones)."""
     if not entry.class_qualname:
+        return set()
+    if is_staticmethod(entry.function):
         return set()
     first_param = _first_parameter(entry.function)
     return {"self", first_param} if first_param else {"self"}
@@ -176,14 +205,44 @@ class _CallGraphIndex:
             else {}
         )
         is_bare_name = "." not in call
+        shadowed = is_bare_name and _is_locally_shadowed(call, caller.function)
+        imported = (
+            self._imported_bare_target(call, caller.module)
+            if is_bare_name and not shadowed
+            else None
+        )
         candidates = (
             _unique(self.by_qname.get(call)),
             own_methods.get(name),
             _unique(self.by_qualified.get(call)),
-            self.module_functions.get(caller.module_id, {}).get(call) if is_bare_name else None,
-            _unique(self.by_bare.get(call)) if is_bare_name else None,
+            self.module_functions.get(caller.module_id, {}).get(call)
+            if is_bare_name and not shadowed
+            else None,
+            _unique(self.by_qualified.get(imported)) if imported else None,
         )
         return next((key for key in candidates if key is not None), None)
+
+    @staticmethod
+    def _imported_bare_target(name: str, module: Module) -> str | None:
+        """Resolve bare imported symbols, including aliases and wildcard imports."""
+        for imp in module.imports:
+            if not hasattr(imp, "module"):
+                continue
+            imported_module = imp.module
+            if imp.level:
+                parts = module.name.split(".")
+                levels_up = imp.level - 1 if module.is_package_init else imp.level
+                parts = parts[: max(len(parts) - levels_up, 0)]
+                imported_module = ".".join([*parts, *([imp.module] if imp.module else [])])
+            if not imp.is_from:
+                continue
+            if imp.is_wildcard_import or "*" in imp.names:
+                return f"{imported_module}.{name}" if imported_module else name
+            for original in imp.names:
+                alias = imp.aliases.get(original, original)
+                if alias == name:
+                    return f"{imported_module}.{original}" if imported_module else original
+        return None
 
 
 class FanInOutMetric(BaseMetric):
@@ -437,7 +496,8 @@ class FanInOutMetric(BaseMetric):
         """
         logger.debug(f"Calculando acoplamiento para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "avg_calls": 0.0,
                 "max_calls": 0.0,
@@ -449,7 +509,7 @@ class FanInOutMetric(BaseMetric):
         method_couplings = []
 
         # Calcular acoplamiento para cada método
-        for method in cls.methods:
+        for method in methods:
             method_fan_out = self.calculate_function(method)
             method_couplings.append(method_fan_out)
 
@@ -460,7 +520,7 @@ class FanInOutMetric(BaseMetric):
             "avg_calls": sum(method_couplings) / len(method_couplings),
             "max_calls": float(max(method_couplings)),
             "inheritance_coupling": float(inheritance_coupling),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "highly_coupled_methods": self.count_high_values(method_couplings),
         }
 
@@ -537,9 +597,13 @@ class FanInOutMetric(BaseMetric):
             structural: Acoplamiento por imports y herencia (y número de módulos).
             call_graph: Grafo de llamadas del que se obtiene el Fan-In.
         """
+        fan_ins = [len(callers) for callers in call_graph.values()]
+        total_couplings = [
+            fan_in + fan_out for fan_in, fan_out in zip(fan_ins, fan_outs, strict=True)
+        ]
         return {
-            "avg_coupling": sum(fan_outs) / len(fan_outs) if fan_outs else 0.0,
-            "max_coupling": float(max(fan_outs, default=0.0)),
+            "avg_coupling": sum(total_couplings) / len(total_couplings) if total_couplings else 0.0,
+            "max_coupling": float(max(total_couplings, default=0.0)),
             **structural,
             "entity_count": float(len(fan_outs)),
             "highly_coupled_entities": self.count_high_values(fan_outs),
@@ -547,29 +611,10 @@ class FanInOutMetric(BaseMetric):
             **self._fan_out_stats(fan_outs),
         }
 
-    def calculate(self, entity: CodeEntity) -> float | dict[str, float]:
-        """Calcula la métrica para una entidad específica delegando al método apropiado.
-
-        Args:
-            entity: Entidad de código a analizar.
-
-        Returns:
-            float: Valor de la métrica para la entidad.
-        """
-        if isinstance(entity, Function):
-            return self.calculate_function(entity)
-        elif isinstance(entity, Class):
-            return self.calculate_class(entity)
-        elif isinstance(entity, Module):
-            return self.calculate_module(entity)
-        elif isinstance(entity, Project):
-            return self.calculate_project(entity)
-        else:
-            logger.warning(f"Tipo de entidad no soportado: {type(entity)}")
-            return 0.0
-
     @staticmethod
     def aggregate_result(
         result: float | dict[str, float] | None, entity_type: str | None = None
     ) -> float | None:
-        return aggregate_with_keys(result, _AGGREGATE_KEYS_BY_ENTITY.get(entity_type or "", ()))
+        return aggregate_with_keys(
+            result, _AGGREGATE_KEYS_BY_ENTITY.get(entity_type or "project", ("avg_coupling",))
+        )

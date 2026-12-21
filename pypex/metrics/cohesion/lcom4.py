@@ -6,10 +6,13 @@ from itertools import combinations
 from astroid import nodes as astroid_nodes
 
 from pypex.metrics._ast_utils import (
+    _COMPREHENSION_NODES,
     is_abstractmethod,
     is_interface_class,
+    is_overload_function,
     is_staticmethod,
     is_stub_function,
+    iter_function_body,
     walk_function_body,
 )
 from pypex.metrics.base import BaseMetric, first_key_value
@@ -45,6 +48,100 @@ def _receiver_attributes(func_node: astroid_nodes.NodeNG, receiver: str) -> set[
         for node in walk_function_body(func_node)
         if _is_receiver_attribute(node, receiver)
     }
+
+
+def _bound_param_names(args_node: astroid_nodes.Arguments) -> set[str]:
+    """Nombres de parámetros enlazados por una firma de función o lambda de Astroid."""
+    names: set[str] = {
+        arg.name for arg in (*args_node.posonlyargs, *args_node.args, *args_node.kwonlyargs)
+    }
+    if isinstance(args_node.vararg, str) and args_node.vararg:
+        names.add(args_node.vararg)
+    if isinstance(args_node.kwarg, str) and args_node.kwarg:
+        names.add(args_node.kwarg)
+    return names
+
+
+def _comprehension_children(
+    node: astroid_nodes.NodeNG, active: frozenset[str]
+) -> list[tuple[astroid_nodes.NodeNG, frozenset[str]]]:
+    """Hijos de una comprensión respetando el sombreado de sus variables de iteración.
+
+    En Python el primer ``iter`` se evalúa en el ámbito contenedor; cada cláusula
+    ``for target in iter if ...`` sombrea los nombres de ``target`` en sus ``ifs``,
+    en las cláusulas siguientes y en las expresiones de salida.
+    """
+    children: list[tuple[astroid_nodes.NodeNG, frozenset[str]]] = []
+    current = active
+    for generator in getattr(node, "generators", ()):
+        if current:
+            children.append((generator.iter, current))
+        target_names = {
+            assigned.name
+            for assigned in generator.target.nodes_of_class(astroid_nodes.AssignName)
+            if assigned.name
+        }
+        current = current - target_names
+        if current:
+            children.extend((cond, current) for cond in generator.ifs)
+    if current:
+        if isinstance(node, astroid_nodes.DictComp):
+            children.append((node.key, current))
+            children.append((node.value, current))
+        else:
+            elt = getattr(node, "elt", None)
+            if elt is not None:
+                children.append((elt, current))
+    return children
+
+
+def _scoped_children(
+    node: astroid_nodes.NodeNG, active: frozenset[str]
+) -> list[tuple[astroid_nodes.NodeNG, frozenset[str]]]:
+    """Hijos de ``node`` junto con los receptores aún visibles (sin sombreado)."""
+    if isinstance(node, astroid_nodes.ClassDef):
+        return []
+    if isinstance(node, _COMPREHENSION_NODES):
+        return _comprehension_children(node, active)
+    if isinstance(node, (astroid_nodes.FunctionDef, astroid_nodes.AsyncFunctionDef)):
+        shadowed = active - _bound_param_names(node.args)
+        children: list[tuple[astroid_nodes.NodeNG, frozenset[str]]] = [
+            (default, active)
+            for default in (*node.args.defaults, *node.args.kw_defaults)
+            if default is not None
+        ]
+        if shadowed:
+            children.extend((stmt, shadowed) for stmt in node.body)
+        return children
+    if isinstance(node, astroid_nodes.Lambda):
+        shadowed = active - _bound_param_names(node.args)
+        children = [
+            (default, active)
+            for default in (*node.args.defaults, *node.args.kw_defaults)
+            if default is not None
+        ]
+        if shadowed:
+            children.append((node.body, shadowed))
+        return children
+    return [(child, active) for child in node.get_children()]
+
+
+def _receiver_attributes_scoped(func_node: astroid_nodes.NodeNG, receivers: set[str]) -> set[str]:
+    """Extract receiver attributes while retaining closures and respecting shadowing."""
+    initial = frozenset(receivers)
+    if not initial:
+        return set()
+    found: set[str] = set()
+    pending: list[tuple[astroid_nodes.NodeNG, frozenset[str]]] = [
+        (stmt, initial) for stmt in iter_function_body(func_node)
+    ]
+    while pending:
+        node, active = pending.pop()
+        if isinstance(node, _ATTRIBUTE_NODES) and isinstance(node.expr, astroid_nodes.Name):
+            if node.expr.name in active and not _is_method_call(node):
+                found.add(node.attrname)
+        pending.extend(_scoped_children(node, active))
+    return found
 
 
 def _lcom4_result(
@@ -95,6 +192,9 @@ class LCOM4(BaseMetric):
     concretos que los llaman (patrón *template method*), pero solo se cuentan los
     componentes que contienen algún método concreto. Una interfaz sin métodos concretos
     tiene LCOM4 = 0, igual que una clase sin métodos.
+
+    Los constructores y métodos de ciclo de vida (``__init__``, ``__new__``, ``__del__``),
+    los ``@staticmethod`` y los stubs ``@overload`` se excluyen del grafo.
 
     ### Algoritmo paso a paso:
     1. Crear un nodo para cada método de la clase
@@ -225,8 +325,15 @@ class LCOM4(BaseMetric):
         return graph
 
     def _cohesion_methods(self, cls: Class) -> list[Function]:
-        """Métodos que participan en la cohesión (excluye los @staticmethod)."""
-        return [m for m in cls.methods if not is_staticmethod(m)]
+        """Métodos de instancia/clase; excluye estáticos, overloads y lifecycle."""
+        lifecycle = {"__init__", "__new__", "__del__"}
+        return [
+            method
+            for method in cls.methods
+            if not is_staticmethod(method)
+            and not is_overload_function(method)
+            and method.name not in lifecycle
+        ]
 
     def _concrete_method_names(self, cls: Class, cohesion_methods: list[Function]) -> set[str]:
         """Nombres de método con alguna definición concreta (no abstracta).
@@ -318,8 +425,9 @@ class LCOM4(BaseMetric):
         """Extrae atributos de instancia accedidos desde el método.
 
         Recorre el cuerpo del método en el AST. Cuenta lecturas, escrituras
-        (``self.x = 1``, ``self.x += 1``) y borrados (``del self.x``), y no desciende a
-        funciones o clases anidadas. Las llamadas directas ``self.metodo(...)`` no son
+        (``self.x = 1``, ``self.x += 1``) y borrados (``del self.x``), y mantiene cierres
+        anidados que capturan el receptor sin confundir parámetros que lo sombrean.
+        Las llamadas directas ``self.metodo(...)`` no son
         atributos: se cuentan como llamadas entre métodos.
 
         Args:
@@ -331,7 +439,20 @@ class LCOM4(BaseMetric):
         # Sin nodo AST o sin receptor (self/cls) no se pueden extraer atributos
         node = method.astroid_node
         receiver = self._first_param_name(method) if node is not None else None
-        return _receiver_attributes(node, receiver) if receiver is not None else set()
+        if receiver is None or node is None:
+            return set()
+        receivers = {receiver}
+        if method.parent_class:
+            receivers.add(method.parent_class)
+        if method.astroid_node is not None:
+            parent = method.astroid_node.parent
+            if isinstance(parent, astroid_nodes.ClassDef):
+                receivers.add(parent.name)
+                try:
+                    receivers.add(parent.qname())
+                except Exception:
+                    pass
+        return _receiver_attributes_scoped(node, receivers)
 
     def _extract_method_name(
         self, call: str, cls: Class | None = None, method: Function | None = None
@@ -356,7 +477,7 @@ class LCOM4(BaseMetric):
         if not sep or not prefix or not name or "." in name:
             return None
 
-        receivers = {"self"}
+        receivers: set[str] = {"self"} if method is None else set()
         if method is not None:
             first_param = self._first_param_name(method)
             if first_param:

@@ -686,6 +686,33 @@ class TestFanInOutCallGraph:
         assert graph["m1::dup"] == set()
         assert graph["m2::dup"] == set()
 
+    def test_bare_calls_only_resolve_in_same_module_or_explicit_imports(self):
+        modules = _parse_modules(
+            ("lib", "def helper(): return 1\ndef other(): return 2\n"),
+            (
+                "app",
+                "from lib import helper as local\n"
+                "def caller(): return local()\n"
+                "def unrelated(): return other()\n",
+            ),
+        )
+        graph = self.metric._build_call_graph_for_modules(modules)
+        assert _fan_in(graph, "lib::helper") == 1
+        assert _fan_in(graph, "lib::other") == 0
+
+    def test_staticmethod_parameter_is_not_a_class_receiver(self):
+        (module,) = _parse_modules(
+            (
+                "m",
+                "class Svc:\n"
+                " def validate(self): return True\n"
+                " @staticmethod\n"
+                " def run(config): return config.validate()\n",
+            )
+        )
+        graph = self.metric._build_call_graph_for_modules([module])
+        assert _fan_in(graph, "Svc.validate") == 0
+
     def test_bare_name_prefers_same_module(self):
         modules = [
             Module(name="m1", functions=[Function(name="dup")]),
@@ -800,6 +827,8 @@ class TestFanInOutCallGraph:
         assert result["avg_fan_in"] == 1.0
         assert result["max_fan_out"] == 2.0
         assert result["avg_fan_out"] == pytest.approx(1.0)
+        assert result["avg_coupling"] == pytest.approx(result["avg_fan_in"] + result["avg_fan_out"])
+        assert result["max_coupling"] == 2.0
         for key in ("avg_fan_in", "max_fan_in", "total_fan_in", "avg_fan_out", "max_fan_out"):
             assert isinstance(result[key], float)
         # Claves y tipos previos se conservan
@@ -831,6 +860,57 @@ class TestFanInOutCallGraph:
             assert result["total_fan_in"] == 0.0
             assert result["avg_fan_out"] == 0.0
             assert result["max_fan_out"] == 0.0
+
+    def test_aggregate_without_entity_type_uses_coupling_key(self):
+        result = {"avg_coupling": 2.5, "max_coupling": 7.0, "entity_count": 4.0}
+        assert self.metric.aggregate_result(result, None) == 2.5
+
+    def test_shadowing_parameter_does_not_add_fan_in_to_module_function(self):
+        (mod,) = _parse_modules(
+            (
+                "shadow",
+                "def helper():\n    return 1\n\ndef caller(helper):\n    return helper()\n",
+            )
+        )
+        result = self.metric.calculate_module(mod)
+        assert result["total_fan_in"] == 0.0
+
+    def test_os_path_multi_candidate_inference_counts_once_in_fan_out(self):
+        (mod,) = _parse_modules(
+            (
+                "paths",
+                "import os\n\n"
+                "def join_one(p):\n"
+                "    return os.path.join(p, 'a')\n\n"
+                "def nested_two(p):\n"
+                "    return os.path.basename(os.path.dirname(p))\n",
+            )
+        )
+        by_name = {fn.name: fn for fn in mod.functions}
+        assert self.metric.calculate_function(by_name["join_one"]) == 1.0
+        assert self.metric.calculate_function(by_name["nested_two"]) == 2.0
+
+    def test_calls_inside_nested_functions_do_not_leak_to_enclosing_fan_out_or_fan_in(self):
+        (mod,) = _parse_modules(
+            (
+                "nested",
+                "def outer():\n"
+                "    def inner():\n"
+                "        return len([1]) + max(1, 2)\n"
+                "    return 0\n\n"
+                "def m():\n"
+                "    def g():\n"
+                "        def h():\n"
+                "            return 1\n"
+                "        return h()\n"
+                "    return g()\n",
+            )
+        )
+        by_name = {fn.name: fn for fn in mod.functions}
+        assert self.metric.calculate_function(by_name["outer"]) == 0.0
+        assert self.metric.calculate_function(by_name["outer"].nested_functions[0]) == 2.0
+        assert by_name["m"].calls == {"nested.m.g"}
+        assert by_name["m"].nested_functions[0].calls == {"nested.m.g.h"}
 
 
 if __name__ == "__main__":
