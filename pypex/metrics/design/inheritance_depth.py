@@ -5,6 +5,7 @@ from collections.abc import Iterable
 import astroid
 from astroid import nodes
 
+from pypex.metrics._ast_utils import iter_module_classes
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.parser.code_entities import Class, Module, Project
 from pypex.services.logging_service import get_logger
@@ -143,7 +144,9 @@ class InheritanceDepthMetric(BaseMetric):
             Dict[str, float]: ``dit``, ``direct_bases`` y ``ancestors`` de la clase.
         """
         logger.debug(f"Calculando profundidad de herencia para clase: {cls.name}")
-        direct_bases = [base for base in cls.base_classes if base not in _ROOT_CLASSES]
+        direct_bases = list(
+            dict.fromkeys(base for base in cls.base_classes if base not in _ROOT_CLASSES)
+        )
         return {
             "dit": float(self._class_depth(cls)),
             "direct_bases": float(len(direct_bases)),
@@ -152,11 +155,13 @@ class InheritanceDepthMetric(BaseMetric):
 
     @staticmethod
     def _class_depth(cls: Class) -> int:
-        """DIT desde el nodo AST, o el número de ancestros del MRO si no hay nodo."""
+        """DIT desde el nodo AST, el MRO o ``cls.inheritance_depth`` si no hay nodo."""
         node = cls.astroid_node
         if isinstance(node, nodes.ClassDef):
             return _tree_depth(node)
-        return len(_ancestors(cls))
+        if cls.mro_qnames:
+            return len(_ancestors(cls))
+        return cls.inheritance_depth
 
     def _classes_summary(self, classes: Iterable[Class]) -> dict[str, float]:
         """Resumen de DIT de ``classes``."""
@@ -164,7 +169,7 @@ class InheritanceDepthMetric(BaseMetric):
         return _summary(depths, self.count_high_values(depths))
 
     def calculate_module(self, module: Module) -> dict[str, float]:
-        """Calcula el DIT máximo y medio de las clases de un módulo.
+        """Calcula el DIT máximo y medio de las clases de un módulo (incluidas internas).
 
         Args:
             module: Módulo a analizar.
@@ -173,10 +178,10 @@ class InheritanceDepthMetric(BaseMetric):
             Dict[str, float]: ``max_dit``, ``avg_dit``, ``class_count`` y ``deep_classes``.
         """
         logger.debug(f"Calculando profundidad de herencia para módulo: {module.name}")
-        return self._classes_summary(module.classes)
+        return self._classes_summary(iter_module_classes(module))
 
     def calculate_project(self, project: Project) -> dict[str, float]:
-        """Calcula el DIT máximo y medio de todas las clases del proyecto.
+        """Calcula el DIT máximo y medio de todas las clases del proyecto (incluidas internas).
 
         Args:
             project: Proyecto a analizar.
@@ -185,7 +190,9 @@ class InheritanceDepthMetric(BaseMetric):
             Dict[str, float]: ``max_dit``, ``avg_dit``, ``class_count`` y ``deep_classes``.
         """
         logger.debug(f"Calculando profundidad de herencia para proyecto: {project.name}")
-        return self._classes_summary(cls for module in project.modules for cls in module.classes)
+        return self._classes_summary(
+            cls for module in project.modules for cls in iter_module_classes(module)
+        )
 
     @staticmethod
     def aggregate_result(

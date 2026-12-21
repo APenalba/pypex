@@ -6,6 +6,7 @@ de la métrica de líneas de código, incluyendo edge cases.
 
 import pytest
 
+from pypex.metrics.base import InvalidEntityError
 from pypex.metrics.size.lines_of_code import LinesOfCodeMetric
 from pypex.parser.code_entities import Class, Module, Project
 from tests.unit.metrics.test_utils import AssertionHelpers, TestEntityFactory
@@ -295,13 +296,14 @@ class TestLinesOfCodeRealParser:
         "    return 1\n"
     )
 
-    def _parse_module(self):
+    def _parse_module(self, source: str | None = None):
         import astroid
 
         from pypex.parser.astroid_visitor import AstroidNodeVisitor
 
-        tree = astroid.parse(self.SOURCE, module_name="shapes")
-        return AstroidNodeVisitor(tree, "shapes.py").analyze()
+        text = self.SOURCE if source is None else source
+        tree = astroid.parse(text, module_name="shapes")
+        return AstroidNodeVisitor(tree, "shapes.py", text.splitlines(keepends=True)).analyze()
 
     def test_class_total_sloc_within_total_loc(self):
         module = self._parse_module()
@@ -310,6 +312,7 @@ class TestLinesOfCodeRealParser:
 
         result = metric.calculate_class(cls)
 
+        assert result["total_sloc"] > 0.0
         assert result["total_sloc"] <= result["total_loc"]
         assert result["total_sloc"] == float(cls.source_lines_of_code)
         assert result["class_sloc"] + result["methods_sloc"] == result["total_sloc"]
@@ -323,6 +326,103 @@ class TestLinesOfCodeRealParser:
 
         assert result["classes_sloc"] == float(sum(c.source_lines_of_code for c in module.classes))
         assert result["total_code_sloc"] <= result["total_loc"]
+
+    def test_class_with_multiline_method_docstring_excludes_docstring_from_class_sloc(self):
+        source = (
+            "class Greeter:\n"
+            "    def hello(self):\n"
+            '        """Line 1\n'
+            "        Line 2\n"
+            "        Line 3\n"
+            "        Line 4\n"
+            '        Line 5"""\n'
+            "        return 'hi'\n"
+        )
+        module = self._parse_module(source)
+        cls = module.classes[0]
+
+        result = LinesOfCodeMetric().calculate_class(cls)
+
+        assert result["class_sloc"] == 1.0
+        assert result["methods_sloc"] == 2.0
+        assert result["total_sloc"] == 3.0
+        assert result["documentation_lines"] == 5.0
+        assert result["documentation_ratio"] == pytest.approx(5.0 / 3.0)
+
+    def test_nested_functions_and_inner_classes_not_double_counted(self):
+        source = (
+            "class Outer:\n"
+            "    attr = 1\n"
+            "    class Inner:\n"
+            "        def inner_m(self):\n"
+            "            return 1\n"
+            "    def method(self):\n"
+            "        def helper():\n"
+            "            return 2\n"
+            "        return helper()\n"
+            "\n"
+            "def top():\n"
+            "    def nested():\n"
+            "        return 3\n"
+            "    return nested()\n"
+        )
+        module = self._parse_module(source)
+        metric = LinesOfCodeMetric()
+        outer = module.classes[0]
+
+        cls_result = metric.calculate_class(outer)
+        mod_result = metric.calculate_module(module)
+
+        assert cls_result["class_sloc"] == 2.0  # class Outer: + attr = 1
+        assert cls_result["methods_sloc"] == 4.0  # method + helper
+        assert cls_result["total_sloc"] == 9.0  # 2 + 4 + 3 (Inner)
+        assert mod_result["classes_sloc"] == 9.0
+        assert mod_result["functions_sloc"] == 4.0
+        assert mod_result["total_code_sloc"] == 13.0
+        assert mod_result["total_sloc"] == 13.0
+
+    def test_overload_stubs_excluded_from_method_averages_but_kept_in_total_sloc(self):
+        source = (
+            "from typing import overload\n"
+            "\n"
+            "class Store:\n"
+            "    @overload\n"
+            "    def get(self, k: str) -> str: ...\n"
+            "    @overload\n"
+            "    def get(self, k: int) -> int: ...\n"
+            "    def get(self, k):\n"
+            "        a = 1\n"
+            "        b = 2\n"
+            "        c = 3\n"
+            "        return k\n"
+        )
+        module = self._parse_module(source)
+        cls = module.classes[0]
+
+        result = LinesOfCodeMetric().calculate_class(cls)
+
+        assert result["class_sloc"] == 1.0  # class Store:
+        assert result["methods_sloc"] == 9.0  # 2 + 2 (overloads) + 5 (real get)
+        assert result["total_sloc"] == 10.0
+        assert result["avg_method_sloc"] == 5.0
+        assert result["max_method_sloc"] == 5.0
+
+    def test_class_with_only_overload_stubs(self):
+        source = (
+            "from typing import overload\n"
+            "\n"
+            "class Stubs:\n"
+            "    @overload\n"
+            "    def f(self, x: int) -> int: ...\n"
+        )
+        module = self._parse_module(source)
+        result = LinesOfCodeMetric().calculate_class(module.classes[0])
+
+        assert result["total_sloc"] == 3.0
+        assert result["class_sloc"] == 1.0
+        assert result["methods_sloc"] == 2.0
+        assert result["avg_method_sloc"] == 0.0
+        assert result["max_method_sloc"] == 0.0
 
 
 class TestLinesOfCodeModules:
@@ -686,12 +786,14 @@ class TestLinesOfCodeEdgeCases:
         assert isinstance(result, dict)
         assert result["total_sloc"] == 50.0
 
-        # Proyecto
+        # Proyecto: calculate() sigue el contrato de BaseMetric y exige calculate_project()
         project = self.factory.create_project_with_modules("test_project")
         project.modules[0].source_lines_of_code = 100
-        result = self.metric.calculate(project)
-        assert isinstance(result, dict)
-        assert result["total_sloc"] == 100.0
+        with pytest.raises(InvalidEntityError):
+            self.metric.calculate(project)
+        project_result = self.metric.calculate_project(project)
+        assert isinstance(project_result, dict)
+        assert project_result["total_sloc"] == 100.0
 
     def test_get_aggregated_value(self):
         """Test get_aggregated_value para diferentes entidades."""
@@ -709,15 +811,14 @@ class TestLinesOfCodeEdgeCases:
         assert aggregated == 39.0
 
     def test_unsupported_entity_type(self):
-        """Test con tipo de entidad no soportado."""
+        """Test con tipo de entidad no soportado lanza InvalidEntityError."""
 
-        # Crear un objeto mock que no es ningún tipo conocido
         class UnsupportedEntity:
             pass
 
         unsupported = UnsupportedEntity()
-        result = self.metric.calculate(unsupported)
-        assert result == 0.0
+        with pytest.raises(InvalidEntityError):
+            self.metric.calculate(unsupported)  # type: ignore[arg-type]
 
     def test_extreme_values(self):
         """Test con valores extremos."""
@@ -781,15 +882,39 @@ class TestLinesOfCodeIntegration:
 
         try:
             get_threshold_config().set_thresholds(
-                "lines_of_code", {"low": 10.0, "medium": 20.0, "high": 40.0}
+                "lines_of_code", {"low": 60.0, "medium": 150.0, "high": 300.0}
             )
             assert self.metric.get_thresholds_for_entity("function") == {
-                "low": 10.0,
-                "medium": 20.0,
-                "high": 40.0,
+                "low": 60.0,
+                "medium": 150.0,
+                "high": 300.0,
+            }
+            # Clases y módulos escalan proporcionalmente desde los umbrales configurados (x2)
+            assert self.metric.get_thresholds_for_entity("class") == {
+                "low": 400.0,
+                "medium": 1000.0,
+                "high": 2000.0,
+            }
+            assert self.metric.get_thresholds_for_entity("module") == {
+                "low": 1000.0,
+                "medium": 3000.0,
+                "high": 6000.0,
             }
         finally:
             get_config().reset_for_testing()
+
+    def test_entity_thresholds_support_explicit_profile_without_mutating_global(self):
+        from pypex.metrics.thresholds import get_threshold_config
+
+        config = get_threshold_config()
+        assert config.active_profile == "normal"
+
+        strict_class = self.metric.get_thresholds_for_entity("class", profile="strict")
+        permissive_module = self.metric.get_thresholds_for_entity("module", profile="permissive")
+
+        assert strict_class == {"low": 140.0, "medium": 350.0, "high": 700.0}
+        assert permissive_module == {"low": 750.0, "medium": 2250.0, "high": 4500.0}
+        assert config.active_profile == "normal"
 
     def test_interpretation_with_known_values(self):
         """Cada valor cae en el nivel de su umbral (el umbral es el inicio del nivel)."""

@@ -83,8 +83,141 @@ class TestDesignComplexityFunctions:
     def test_if_with_call_in_body(self):
         assert _iv("def f(x):\n    if x:\n        g()\n") == 2.0
 
-    def test_if_with_call_in_condition(self):
-        assert _iv("def f(x):\n    if g(x):\n        return 1\n") == 2.0
+    def test_if_with_unconditional_call_in_condition_only(self):
+        # g(x) se evalúa incondicionalmente antes de la rama; el if no gobierna ninguna llamada
+        assert _iv("def f(x):\n    if g(x):\n        return 1\n") == 1.0
+        assert _iv("def f(x):\n    if len(x) > 0:\n        y = 1\n") == 1.0
+
+    def test_for_with_unconditional_iter_call_only(self):
+        # range(n) se evalúa una sola vez antes del bucle; sin llamadas en el cuerpo iv(G) == 1
+        assert _iv("def f(n):\n    total = 0\n    for i in range(n):\n        total += i\n") == 1.0
+
+    def test_early_return_guard_governs_subsequent_call(self):
+        assert _iv("def f(x):\n    if x:\n        return 1\n    return compute()\n") == 2.0
+        assert _iv("def f(a, b):\n    if a and b:\n        return 1\n    return compute()\n") == 3.0
+        assert (
+            _iv(
+                "def f(x):\n"
+                "    if x == 1:\n"
+                "        return 1\n"
+                "    elif x == 2:\n"
+                "        return 2\n"
+                "    return compute()\n"
+            )
+            == 3.0
+        )
+
+    def test_non_exiting_if_does_not_govern_subsequent_call(self):
+        src = """
+        def f(x):
+            if x:
+                y = 1
+            else:
+                y = 2
+            return compute(y)
+        """
+        assert _iv(src) == 1.0
+
+    def test_always_exiting_if_does_not_govern_unreachable_call(self):
+        src = """
+        def f(x):
+            if x:
+                return 1
+            else:
+                return 2
+            return compute()
+        """
+        assert _iv(src) == 1.0
+
+    def test_loop_exit_governance(self):
+        # continue salta process(x) en el cuerpo del bucle
+        assert (
+            _iv(
+                "def f(xs):\n"
+                "    for x in xs:\n"
+                "        if x < 0:\n"
+                "            continue\n"
+                "        process(x)\n"
+            )
+            == 3.0
+        )
+        # break NO salta process() tras el bucle
+        assert (
+            _iv(
+                "def f(xs):\n"
+                "    for x in xs:\n"
+                "        if x < 0:\n"
+                "            break\n"
+                "    process()\n"
+            )
+            == 1.0
+        )
+        # break SÍ salta el else del bucle
+        assert (
+            _iv(
+                "def f(xs):\n"
+                "    for x in xs:\n"
+                "        if x < 0:\n"
+                "            break\n"
+                "    else:\n"
+                "        process()\n"
+            )
+            == 3.0
+        )
+        # return SÍ salta process() tras el bucle
+        assert (
+            _iv(
+                "def f(xs):\n"
+                "    for x in xs:\n"
+                "        if x < 0:\n"
+                "            return\n"
+                "    process()\n"
+            )
+            == 3.0
+        )
+
+    def test_try_handler_early_return_governs_subsequent_call(self):
+        src = """
+        def f(d):
+            try:
+                x = d["a"]
+            except KeyError:
+                return 0
+            return compute(x)
+        """
+        assert _iv(src) == 2.0
+
+    def test_match_case_governs_default_branch_call(self):
+        src = """
+        def f(x):
+            match x:
+                case 1:
+                    return 0
+                case _:
+                    return compute()
+        """
+        assert _iv(src) == 2.0
+
+    def test_match_early_return_governs_subsequent_call(self):
+        src = """
+        def f(x):
+            match x:
+                case 1:
+                    return 0
+            return compute()
+        """
+        assert _iv(src) == 2.0
+
+    def test_match_subject_call_alone_is_unconditional(self):
+        src = """
+        def f(x):
+            match get_kind(x):
+                case 1:
+                    return 1
+                case _:
+                    return 2
+        """
+        assert _iv(src) == 1.0
 
     def test_elif_chain_counts_each_governing_branch(self):
         src = """
@@ -161,7 +294,14 @@ class TestDesignComplexityFunctions:
         assert _iv(src) == 1.0
 
     def test_boolop_with_call(self):
-        assert _iv("def f(a, b):\n    return g(a) and b and a\n") == 3.0
+        # El primer operando se evalúa incondicionalmente: sin llamadas en los siguientes, iv == 1
+        assert _iv("def f(a, b):\n    return g(a) and b and a\n") == 1.0
+        # Los operadores anteriores a una llamada en cortocircuito sí la gobiernan
+        assert _iv("def f(a, b):\n    return a and b and g(a)\n") == 3.0
+        assert _iv("def f(a, b, c):\n    return a and g(b) and c\n") == 2.0
+
+    def test_comprehension_with_unconditional_iter_call_only(self):
+        assert _iv("def f(n):\n    return [x for x in range(n) if x > 0]\n") == 1.0
 
     def test_boolop_without_call(self):
         assert _iv("def f(a, b):\n    return a and b\n") == 1.0
@@ -250,23 +390,63 @@ class TestDesignComplexityFunctions:
     def test_async_function(self):
         assert _iv("async def f(x):\n    if x:\n        await g()\n") == 2.0
 
-    def test_iv_is_bounded_by_cyclomatic_complexity(self):
-        src = """
-        def f(xs, d):
-            total = 0
-            for x in xs:
-                if x > 0 and d.get(x):
-                    total += x
-                elif x < -10:
-                    continue
+    @pytest.mark.parametrize(
+        "src",
+        [
+            """
+            def f(xs, d):
+                total = 0
+                for x in xs:
+                    if x > 0 and d.get(x):
+                        total += x
+                    elif x < -10:
+                        continue
+                    else:
+                        total -= 1
+                try:
+                    send(total)
+                except OSError:
+                    pass
+                return [y for y in xs if y] if total else None
+            """,
+            """
+            def f(x, y):
+                if x and y:
+                    return 0
+                match x:
+                    case 1 if y > 0:
+                        return 1
+                    case _:
+                        return compute(x)
+            """,
+            """
+            def f(xs):
+                for x in range(len(xs)):
+                    if x == 0:
+                        continue
+                    if x == 1:
+                        break
+                    if x == 2:
+                        return
                 else:
-                    total -= 1
-            try:
-                send(total)
-            except OSError:
-                pass
-            return [y for y in xs if y] if total else None
-        """
+                    fallback()
+                finish()
+            """,
+            """
+            def f(a, b, c):
+                try:
+                    x = a if b and c else 0
+                except ValueError:
+                    return -1
+                except TypeError:
+                    log(a)
+                finally:
+                    cleanup()
+                return run(x)
+            """,
+        ],
+    )
+    def test_iv_is_bounded_by_cyclomatic_complexity(self, src):
         func = _functions(src)["f"]
         iv = self.metric.calculate_function(func)
         cyclomatic = CyclomaticComplexity().calculate_function(func)
@@ -344,6 +524,32 @@ class TestDesignComplexityClasses:
         assert result["method_count"] == 4.0
         assert result["max"] == 3.0
         assert result["average"] == pytest.approx((1 + 3 + 1 + 1) / 4)
+        assert result["methods_with_calls"] == 1.0
+
+    def test_class_excludes_overload_stubs(self):
+        module_node = astroid.parse(
+            textwrap.dedent(
+                """
+                from typing import overload
+
+                class C:
+                    @overload
+                    def dispatch(self, x: int) -> int: ...
+                    @overload
+                    def dispatch(self, x: str) -> str: ...
+                    def dispatch(self, x):
+                        if x:
+                            return self.handle(x)
+                        return x
+                """
+            ),
+            module_name="sample",
+        )
+        cls = AstroidNodeVisitor(module_node, "").analyze().classes[0]
+        result = self.metric.calculate_class(cls)
+        assert result["method_count"] == 1.0
+        assert result["average"] == 2.0
+        assert result["max"] == 2.0
         assert result["methods_with_calls"] == 1.0
 
 

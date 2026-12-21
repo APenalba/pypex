@@ -1,11 +1,15 @@
 """Módulo para calcular la métrica de complejidad de diseño McCabe iv(G)."""
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+
 from astroid import nodes
 
 from pypex.metrics._ast_utils import (
     _COMPREHENSION_NODES,
     _NESTED_DEF_NODES,
     is_irrefutable_pattern,
+    non_overload_methods,
 )
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
@@ -14,6 +18,84 @@ from pypex.services.logging_service import get_logger
 logger = get_logger(__name__)
 
 _TRY_NODES = (nodes.Try, nodes.TryStar)
+
+
+@dataclass(frozen=True)
+class _Flow:
+    """Resumen de salidas posibles de una sentencia o bloque de sentencias."""
+
+    falls_through: bool = True
+    func_exit: bool = False  # return o raise
+    brk: bool = False  # break (en el bucle más interno)
+    cont: bool = False  # continue (en el bucle más interno)
+
+
+_FALLTHROUGH = _Flow()
+_FUNC_EXIT = _Flow(falls_through=False, func_exit=True)
+_BREAK = _Flow(falls_through=False, brk=True)
+_CONTINUE = _Flow(falls_through=False, cont=True)
+
+
+@dataclass(frozen=True)
+class _Continuation:
+    """Llamadas alcanzables tras una sentencia según cómo termine su ejecución."""
+
+    on_fallthrough: bool = False  # saltada por return/raise/break/continue
+    on_no_break: bool = False  # saltada por return/raise/break (p. ej. else de bucle)
+    on_no_func_exit: bool = False  # saltada solo por return/raise (p. ej. tras un bucle)
+
+    @property
+    def any_call(self) -> bool:
+        return self.on_fallthrough or self.on_no_break or self.on_no_func_exit
+
+
+def _seq_flow(first: _Flow, second: _Flow) -> _Flow:
+    """Composición secuencial ``first; second``."""
+    if not first.falls_through:
+        return first
+    return _Flow(
+        falls_through=second.falls_through,
+        func_exit=first.func_exit or second.func_exit,
+        brk=first.brk or second.brk,
+        cont=first.cont or second.cont,
+    )
+
+
+def _union_flow(left: _Flow, right: _Flow) -> _Flow:
+    """Unión de dos ramas alternativas."""
+    return _Flow(
+        falls_through=left.falls_through or right.falls_through,
+        func_exit=left.func_exit or right.func_exit,
+        brk=left.brk or right.brk,
+        cont=left.cont or right.cont,
+    )
+
+
+def _branches_govern_continuation(branches: tuple[_Flow, ...], cont: _Continuation) -> bool:
+    """Indica si elegir entre ``branches`` decide si se ejecuta una llamada en ``cont``."""
+    if cont.on_fallthrough and any(b.falls_through for b in branches):
+        if any(b.func_exit or b.brk or b.cont for b in branches):
+            return True
+    if cont.on_no_break and any(b.falls_through or b.cont for b in branches):
+        if any(b.func_exit or b.brk for b in branches):
+            return True
+    if cont.on_no_func_exit and any(b.falls_through or b.brk or b.cont for b in branches):
+        if any(b.func_exit for b in branches):
+            return True
+    return False
+
+
+def _prepend_to_continuation(
+    stmt_flow: _Flow, stmt_has_call: bool, cont: _Continuation
+) -> _Continuation:
+    """Continuación efectiva justo antes de una sentencia."""
+    return _Continuation(
+        on_fallthrough=stmt_has_call or (stmt_flow.falls_through and cont.on_fallthrough),
+        on_no_break=(stmt_flow.falls_through or stmt_flow.cont) and cont.on_no_break,
+        on_no_func_exit=(
+            (stmt_flow.falls_through or stmt_flow.brk or stmt_flow.cont) and cont.on_no_func_exit
+        ),
+    )
 
 
 def _call_containment(roots: list[nodes.NodeNG]) -> dict[int, bool]:
@@ -41,51 +123,339 @@ def _call_containment(roots: list[nodes.NodeNG]) -> dict[int, bool]:
     return contains
 
 
-def _governed_tests(node: nodes.NodeNG) -> list[nodes.NodeNG]:
-    """Condiciones de ``node`` que deciden si se ejecuta el resto de la construcción.
-
-    La condición de ``if``/``while``/expresión condicional, la guarda de un ``case`` y
-    los filtros ``if`` de una comprensión.
-    """
-    match node:
-        case nodes.If() | nodes.While() | nodes.IfExp():
-            return [node.test]
-        case nodes.MatchCase():
-            return [node.guard] if node.guard is not None else []
-        case nodes.Comprehension():
-            return list(node.ifs)
-        case _:
-            return []
+def _unwind_if_chain(node: nodes.If) -> tuple[list[nodes.If], list[nodes.NodeNG]]:
+    """Aplana iterativamente una cadena ``if / elif / ... / else``."""
+    branches: list[nodes.If] = []
+    current: nodes.If = node
+    while True:
+        branches.append(current)
+        if len(current.orelse) == 1 and isinstance(current.orelse[0], nodes.If):
+            current = current.orelse[0]
+            continue
+        return branches, list(current.orelse)
 
 
-def _decision_owner(node: nodes.NodeNG) -> nodes.NodeNG:
-    """Construcción cuyas llamadas gobiernan las condiciones de ``node``.
+class _DesignDecisionCounter:
+    """Cuenta decisiones que gobiernan llamadas en el cuerpo de una función en O(N)."""
 
-    Los filtros ``if`` cuelgan de cada ``for`` (``Comprehension``) de una comprensión,
-    pero la decisión es de la comprensión entera.
-    """
-    return node.parent if isinstance(node, nodes.Comprehension) else node
+    def __init__(self, contains_call: dict[int, bool]) -> None:
+        self._contains = contains_call
+        self._flow_cache: dict[int, _Flow] = {}
+        self.decisions = 0
 
+    def _has_call(self, node: nodes.NodeNG | None) -> bool:
+        return node is not None and self._contains.get(id(node), False)
 
-def _branch_count(node: nodes.NodeNG) -> int:
-    """Puntos de decisión estructurales de ``node`` (sin mirar si contiene llamadas).
+    def _any_call(self, stmts: Sequence[nodes.NodeNG]) -> bool:
+        return any(self._contains.get(id(stmt), False) for stmt in stmts)
 
-    ``if``, expresión condicional y bucles aportan uno; un ``case`` refutable, uno más
-    su guarda; una comprensión, uno por filtro ``if``; y una expresión booleana, uno por
-    operador. Los ``try`` se tratan aparte porque dependen de dónde están las llamadas.
-    """
-    match node:
-        case nodes.If() | nodes.IfExp() | nodes.For() | nodes.While():  # For incluye AsyncFor
-            return 1
-        case nodes.MatchCase():
-            irrefutable = is_irrefutable_pattern(node.pattern)
-            return (0 if irrefutable else 1) + (1 if node.guard is not None else 0)
-        case nodes.BoolOp():
-            return max(len(node.values) - 1, 0)
-        case _ if isinstance(node, _COMPREHENSION_NODES):
-            return sum(len(generator.ifs) for generator in node.generators)
-        case _:
-            return 0
+    def _block_flow(self, stmts: Sequence[nodes.NodeNG]) -> _Flow:
+        flow = _FALLTHROUGH
+        for stmt in stmts:
+            flow = _seq_flow(flow, self._stmt_flow(stmt))
+            if not flow.falls_through:
+                break
+        return flow
+
+    def _stmt_flow(self, stmt: nodes.NodeNG) -> _Flow:
+        cached = self._flow_cache.get(id(stmt))
+        if cached is not None:
+            return cached
+        flow = self._compute_stmt_flow(stmt)
+        self._flow_cache[id(stmt)] = flow
+        return flow
+
+    def _compute_stmt_flow(self, stmt: nodes.NodeNG) -> _Flow:
+        if isinstance(stmt, _NESTED_DEF_NODES):
+            return _FALLTHROUGH
+        match stmt:
+            case nodes.Return() | nodes.Raise():
+                return _FUNC_EXIT
+            case nodes.Break():
+                return _BREAK
+            case nodes.Continue():
+                return _CONTINUE
+            case nodes.If():
+                branches, final_orelse = _unwind_if_chain(stmt)
+                tail_flow = self._block_flow(final_orelse)
+                for branch in reversed(branches):
+                    tail_flow = _union_flow(self._block_flow(branch.body), tail_flow)
+                    self._flow_cache[id(branch)] = tail_flow
+                return tail_flow
+            case nodes.For() | nodes.While():  # For incluye AsyncFor
+                body_flow = self._block_flow(stmt.body)
+                orelse_flow = self._block_flow(stmt.orelse)
+                return _Flow(
+                    falls_through=body_flow.brk or orelse_flow.falls_through,
+                    func_exit=body_flow.func_exit or orelse_flow.func_exit,
+                    brk=orelse_flow.brk,
+                    cont=orelse_flow.cont,
+                )
+            case nodes.With():  # With incluye AsyncWith
+                return self._block_flow(stmt.body)
+            case nodes.Match():
+                return self._match_flow(stmt)
+            case nodes.Try() | nodes.TryStar():
+                return self._try_flow(stmt)
+            case _:
+                return _FALLTHROUGH
+
+    def _match_flow(self, stmt: nodes.Match) -> _Flow:
+        combined: _Flow | None = None
+        exhaustive = False
+        for case in stmt.cases:
+            body_flow = self._block_flow(case.body)
+            combined = body_flow if combined is None else _union_flow(combined, body_flow)
+            if is_irrefutable_pattern(case.pattern) and case.guard is None:
+                exhaustive = True
+                break
+        if not exhaustive:
+            combined = _FALLTHROUGH if combined is None else _union_flow(combined, _FALLTHROUGH)
+        return combined or _FALLTHROUGH
+
+    def _try_flow(self, stmt: nodes.Try | nodes.TryStar) -> _Flow:
+        normal_flow = _seq_flow(self._block_flow(stmt.body), self._block_flow(stmt.orelse))
+        combined = normal_flow
+        for handler in stmt.handlers:
+            combined = _union_flow(combined, self._block_flow(handler.body))
+        if stmt.finalbody:
+            final_flow = self._block_flow(stmt.finalbody)
+            if not final_flow.falls_through:
+                return final_flow
+            return _Flow(
+                falls_through=combined.falls_through,
+                func_exit=combined.func_exit or final_flow.func_exit,
+                brk=combined.brk or final_flow.brk,
+                cont=combined.cont or final_flow.cont,
+            )
+        return combined
+
+    def walk_block(self, stmts: Sequence[nodes.NodeNG], cont: _Continuation) -> None:
+        """Recorre un bloque de sentencias propagando la continuación hacia atrás."""
+        current = cont
+        for stmt in reversed(stmts):
+            self.walk_stmt(stmt, current)
+            current = _prepend_to_continuation(self._stmt_flow(stmt), self._has_call(stmt), current)
+
+    def walk_stmt(self, stmt: nodes.NodeNG, cont: _Continuation) -> None:
+        if isinstance(stmt, _NESTED_DEF_NODES):
+            return
+        match stmt:
+            case nodes.If():
+                self._walk_if(stmt, cont)
+            case nodes.For():  # incluye AsyncFor
+                self._walk_for(stmt, cont)
+            case nodes.While():
+                self._walk_while(stmt, cont)
+            case nodes.Try() | nodes.TryStar():
+                self._walk_try(stmt, cont)
+            case nodes.Match():
+                self._walk_match(stmt, cont)
+            case nodes.With():  # incluye AsyncWith
+                for ctx_expr, optional_vars in stmt.items:
+                    self.walk_expr(ctx_expr, governed=False)
+                    if optional_vars is not None:
+                        self.walk_expr(optional_vars, governed=False)
+                self.walk_block(stmt.body, cont)
+            case _:
+                for child in stmt.get_children():
+                    self.walk_expr(child, governed=False)
+
+    def _walk_if(self, node: nodes.If, cont: _Continuation) -> None:
+        branches, final_orelse = _unwind_if_chain(node)
+        tail_flow = self._block_flow(final_orelse)
+        for branch in reversed(branches):
+            tail_flow = _union_flow(self._block_flow(branch.body), tail_flow)
+            self._flow_cache[id(branch)] = tail_flow
+
+        for branch in branches:
+            body_calls = self._any_call(branch.body)
+            orelse_calls = self._any_call(branch.orelse)
+            body_flow = self._block_flow(branch.body)
+            orelse_flow = self._block_flow(branch.orelse)
+            governs = (
+                body_calls
+                or orelse_calls
+                or _branches_govern_continuation((body_flow, orelse_flow), cont)
+            )
+            if governs:
+                self.decisions += 1
+            self.walk_expr(branch.test, governed=governs)
+            self.walk_block(branch.body, cont)
+        self.walk_block(final_orelse, cont)
+
+    def _walk_for(self, node: nodes.For, cont: _Continuation) -> None:
+        # ``node.iter`` se evalúa una sola vez antes del bucle: una llamada en la cabecera
+        # (p. ej. ``for i in range(n):``) no está gobernada por la decisión del bucle.
+        body_calls = self._any_call(node.body)
+        orelse_calls = self._any_call(node.orelse)
+        body_flow = self._block_flow(node.body)
+        skips_orelse = orelse_calls and (body_flow.brk or body_flow.func_exit)
+        skips_cont = cont.any_call and body_flow.func_exit
+        if body_calls or skips_orelse or skips_cont:
+            self.decisions += 1
+
+        self.walk_expr(node.iter, governed=False)
+        self.walk_expr(node.target, governed=False)
+        body_cont = _Continuation(
+            on_fallthrough=False,
+            on_no_break=orelse_calls,
+            on_no_func_exit=cont.any_call,
+        )
+        self.walk_block(node.body, body_cont)
+        self.walk_block(node.orelse, cont)
+
+    def _walk_while(self, node: nodes.While, cont: _Continuation) -> None:
+        # En ``while``, la condición se reevalúa en cada iteración: si contiene una llamada,
+        # el bucle decide si esa llamada vuelve a ejecutarse.
+        test_calls = self._has_call(node.test)
+        body_calls = self._any_call(node.body)
+        orelse_calls = self._any_call(node.orelse)
+        body_flow = self._block_flow(node.body)
+        skips_orelse = orelse_calls and (body_flow.brk or body_flow.func_exit)
+        skips_cont = cont.any_call and body_flow.func_exit
+        governs = test_calls or body_calls or skips_orelse or skips_cont
+        if governs:
+            self.decisions += 1
+
+        self.walk_expr(node.test, governed=governs)
+        body_cont = _Continuation(
+            on_fallthrough=False,
+            on_no_break=orelse_calls,
+            on_no_func_exit=cont.any_call,
+        )
+        self.walk_block(node.body, body_cont)
+        self.walk_block(node.orelse, cont)
+
+    def _walk_try(self, node: nodes.Try | nodes.TryStar, cont: _Continuation) -> None:
+        final_flow = self._block_flow(node.finalbody) if node.finalbody else _FALLTHROUGH
+        effective_cont = cont if final_flow.falls_through else _Continuation()
+        protected_calls = self._any_call(node.body) or self._any_call(node.orelse)
+        normal_flow = _seq_flow(self._block_flow(node.body), self._block_flow(node.orelse))
+
+        for handler in node.handlers:
+            handler_flow = self._block_flow(handler.body)
+            if (
+                protected_calls
+                or self._has_call(handler)
+                or _branches_govern_continuation((normal_flow, handler_flow), effective_cont)
+            ):
+                self.decisions += 1
+            if handler.type is not None:
+                self.walk_expr(handler.type, governed=False)
+            self.walk_block(handler.body, effective_cont)
+
+        body_cont = _Continuation(
+            on_fallthrough=effective_cont.on_fallthrough or self._any_call(node.orelse),
+            on_no_break=effective_cont.on_no_break,
+            on_no_func_exit=effective_cont.on_no_func_exit,
+        )
+        self.walk_block(node.body, body_cont)
+        self.walk_block(node.orelse, effective_cont)
+        self.walk_block(node.finalbody, cont)
+
+    def _walk_match(self, node: nodes.Match, cont: _Continuation) -> None:
+        self.walk_expr(node.subject, governed=False)
+        tail_calls = False
+        tail_flow = _FALLTHROUGH
+
+        # Los ``case`` se evalúan en orden como una cadena ``if/elif/else``: un caso
+        # anterior decide si se ejecutan los siguientes (incluido ``case _``).
+        for case in reversed(node.cases):
+            irrefutable = is_irrefutable_pattern(case.pattern)
+            body_calls = self._any_call(case.body)
+            guard_calls = self._has_call(case.guard)
+            body_flow = self._block_flow(case.body)
+            governs_tail_or_cont = (
+                body_calls
+                or tail_calls
+                or _branches_govern_continuation((body_flow, tail_flow), cont)
+            )
+
+            if not irrefutable and (governs_tail_or_cont or guard_calls):
+                self.decisions += 1
+
+            if case.guard is not None:
+                if governs_tail_or_cont:
+                    self.decisions += 1
+                self.walk_expr(case.guard, governed=governs_tail_or_cont)
+
+            self.walk_block(case.body, cont)
+
+            if irrefutable and case.guard is None:
+                tail_calls = body_calls
+                tail_flow = body_flow
+            else:
+                tail_calls = body_calls or guard_calls or tail_calls
+                tail_flow = _union_flow(body_flow, tail_flow)
+
+    def walk_expr(self, node: nodes.NodeNG, governed: bool) -> None:
+        pending: list[tuple[nodes.NodeNG, bool]] = [(node, governed)]
+        while pending:
+            current, is_governed = pending.pop()
+            if isinstance(current, _NESTED_DEF_NODES):
+                continue
+            if isinstance(current, nodes.BoolOp):
+                self._walk_boolop(current, is_governed)
+                continue
+            if isinstance(current, nodes.IfExp):
+                body_calls = self._has_call(current.body)
+                orelse_calls = self._has_call(current.orelse)
+                governs = is_governed or body_calls or orelse_calls
+                if governs:
+                    self.decisions += 1
+                pending.append((current.orelse, is_governed))
+                pending.append((current.body, is_governed))
+                pending.append((current.test, governs))
+                continue
+            if isinstance(current, _COMPREHENSION_NODES):
+                self._walk_comprehension(current, is_governed)
+                continue
+            for child in reversed(list(current.get_children())):
+                pending.append((child, is_governed and not child.is_statement))
+
+    def _walk_boolop(self, node: nodes.BoolOp, governed: bool) -> None:
+        values = node.values
+        if len(values) <= 1:
+            for value in values:
+                self.walk_expr(value, governed=governed)
+            return
+        if governed:
+            self.decisions += len(values) - 1
+            for value in values:
+                self.walk_expr(value, governed=True)
+            return
+        # Por cortocircuito, el operador ``i`` solo decide si se evalúan ``values[i+1:]``.
+        last_call_idx = max(
+            (i for i, value in enumerate(values) if i > 0 and self._has_call(value)),
+            default=0,
+        )
+        self.decisions += last_call_idx
+        for i, value in enumerate(values):
+            self.walk_expr(value, governed=i < last_call_idx)
+
+    def _walk_comprehension(
+        self,
+        node: nodes.ListComp | nodes.DictComp | nodes.SetComp | nodes.GeneratorExp,
+        governed: bool,
+    ) -> None:
+        elt_nodes: list[nodes.NodeNG] = (
+            [node.key, node.value] if isinstance(node, nodes.DictComp) else [node.elt]
+        )
+        downstream_calls = any(self._has_call(elt) for elt in elt_nodes)
+        for elt in elt_nodes:
+            self.walk_expr(elt, governed=False)
+
+        for generator in reversed(node.generators):
+            for cond in reversed(generator.ifs):
+                cond_governs = governed or downstream_calls
+                if cond_governs:
+                    self.decisions += 1
+                self.walk_expr(cond, governed=cond_governs)
+                downstream_calls = downstream_calls or self._has_call(cond)
+            self.walk_expr(generator.iter, governed=False)
+            downstream_calls = downstream_calls or self._has_call(generator.iter)
+            self.walk_expr(generator.target, governed=False)
 
 
 class DesignComplexityMetric(BaseMetric):
@@ -194,7 +564,7 @@ class DesignComplexityMetric(BaseMetric):
             function: Función a analizar.
 
         Returns:
-            float: iv(G) = 1 + decisiones que contienen o gobiernan llamadas. Devuelve 1.0
+            float: iv(G) = 1 + decisiones que gobiernan llamadas. Devuelve 1.0
             si la función no tiene nodo AST.
         """
         logger.debug(f"Calculando complejidad de diseño para función: {function.name}")
@@ -204,78 +574,21 @@ class DesignComplexityMetric(BaseMetric):
             return 1.0
 
         roots = [root.body] if isinstance(root, nodes.Lambda) else list(root.body)
-        # Un recorrido calcula qué subárboles llaman; otro, de arriba abajo, cuenta las
-        # decisiones sabiendo si cada expresión es condición de una construcción que llama
         contains_call = _call_containment(roots)
-        decisions = 0
-        stack: list[tuple[nodes.NodeNG, bool]] = [(node, False) for node in roots]
-        while stack:
-            node, governed = stack.pop()
-            if isinstance(node, _NESTED_DEF_NODES):
-                continue
-            decisions += self._decision_points(node, contains_call, governed)
-            stack.extend(self._children_with_governance(node, contains_call, governed))
+        counter = _DesignDecisionCounter(contains_call)
+        if isinstance(root, nodes.Lambda):
+            counter.walk_expr(root.body, governed=False)
+        else:
+            counter.walk_block(roots, _Continuation())
 
-        return float(1 + decisions)
-
-    @staticmethod
-    def _children_with_governance(
-        node: nodes.NodeNG, contains_call: dict[int, bool], governed: bool
-    ) -> list[tuple[nodes.NodeNG, bool]]:
-        """Hijos de ``node`` y si forman parte de una condición que gobierna llamadas.
-
-        Una condición gobierna llamadas si su construcción las contiene; las subexpresiones
-        de una condición gobernada (``not (a and b)``) también lo están.
-        """
-        owner_calls = contains_call.get(id(_decision_owner(node)), False)
-        governing_ids = {id(test) for test in _governed_tests(node)} if owner_calls else set()
-        return [
-            (child, id(child) in governing_ids or (governed and not child.is_statement))
-            for child in node.get_children()
-        ]
-
-    def _decision_points(
-        self,
-        node: nodes.NodeNG,
-        contains_call: dict[int, bool] | None = None,
-        governed: bool = False,
-    ) -> int:
-        """Puntos de decisión que aporta ``node`` y que contienen o gobiernan llamadas.
-
-        Args:
-            node: Nodo a evaluar.
-            contains_call: Resultado de ``_call_containment`` (se calcula si falta).
-            governed: Si ``node`` forma parte de la condición de una construcción que llama.
-        """
-        if contains_call is None:
-            contains_call = _call_containment([node])
-        if isinstance(node, _TRY_NODES):
-            return self._try_decision_points(node, contains_call)
-        # Cuenta si contiene llamadas o si es un and/or sin llamadas que es la condición
-        # que decide una llamada
-        governs_call = governed and isinstance(node, nodes.BoolOp)
-        counts = contains_call.get(id(node), False) or governs_call
-        return _branch_count(node) if counts else 0
-
-    @staticmethod
-    def _try_decision_points(
-        node: nodes.Try | nodes.TryStar, contains_call: dict[int, bool]
-    ) -> int:
-        """Cada ``except`` cuenta si el bloque protegido (``try``/``else``) o él mismo llama."""
-        protected_calls = any(
-            contains_call.get(id(stmt), False) for stmt in (*node.body, *node.orelse)
-        )
-        return sum(
-            1
-            for handler in node.handlers
-            if protected_calls or contains_call.get(id(handler), False)
-        )
+        return float(1 + counter.decisions)
 
     def calculate_class(self, cls: Class) -> dict[str, float]:
         """Calcula estadísticas de complejidad de diseño para una clase."""
         logger.debug(f"Calculando complejidad de diseño para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "average": 0.0,
                 "max": 0.0,
@@ -283,10 +596,10 @@ class DesignComplexityMetric(BaseMetric):
                 "methods_with_calls": 0.0,
             }
 
-        method_designs = [self.calculate_function(method) for method in cls.methods]
+        method_designs = [self.calculate_function(method) for method in methods]
         return {
             "average": sum(method_designs) / len(method_designs),
             "max": max(method_designs),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "methods_with_calls": float(sum(1 for d in method_designs if d > 1.0)),
         }

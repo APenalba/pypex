@@ -28,11 +28,16 @@ class TestInterpretationScale:
         [
             ("avg_module_sloc", 1600.0, "Alta"),
             ("max_module_sloc", 3000.0, "Muy Alta"),
-            ("avg_entity_sloc", 80.0, "Alta"),
         ],
     )
-    def test_project_per_module_and_per_entity_components(self, component, value, expected):
+    def test_project_per_module_components(self, component, value, expected):
         assert self.metric.interpret(value, component, "project") == expected
+
+    @pytest.mark.parametrize("entity_type", ["module", "project", None])
+    def test_avg_entity_sloc_is_not_evaluated_against_function_scale(self, entity_type):
+        # avg_entity_sloc mezcla funciones y clases: no debe evaluarse con umbrales de función
+        assert _interpretation_scale("avg_entity_sloc", entity_type) == "unscaled"
+        assert self.metric.interpret(160.0, "avg_entity_sloc", entity_type) == "Baja"
 
     @pytest.mark.parametrize(
         ("component", "entity_type", "scale"),

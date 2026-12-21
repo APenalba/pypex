@@ -3,8 +3,13 @@
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import ClassVar
 
-from pypex.metrics._ast_utils import iter_module_functions
+from pypex.metrics._ast_utils import (
+    is_overload_function,
+    iter_module_functions,
+    non_overload_methods,
+)
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.metrics.complexity.cyclomatic import CyclomaticComplexity
 from pypex.metrics.complexity.halstead import HalsteadMetric
@@ -92,10 +97,10 @@ def maintainability_index_with_comments(
     return _normalize(_raw_mi(volume, complexity, sloc) + comment_weight(comment_ratio))
 
 
-def _comment_ratio(function: Function) -> float:
+def _comment_ratio(entity: Function | Module) -> float:
     """Proporción de líneas de comentario y docstring sobre las líneas no vacías."""
-    commented = function.comment_sloc + function.docstring_sloc
-    total = commented + function.source_lines_of_code
+    commented = entity.comment_sloc + entity.docstring_sloc
+    total = commented + entity.source_lines_of_code
     return commented / total if total > 0 else 0.0
 
 
@@ -104,23 +109,57 @@ def _risk(mi: float) -> float:
     return round(_MI_MAX - mi, 2)
 
 
-def _risk_thresholds(metric_name: str, defaults: Mapping[str, float]) -> dict[str, float]:
-    """Umbrales de riesgo: los configurados si la métrica está registrada.
+def _cap_risk_thresholds(thresholds: Mapping[str, float]) -> dict[str, float]:
+    """Acota los umbrales de riesgo al máximo alcanzable (``100.0``)."""
+    return {key: min(_MI_MAX, float(value)) for key, value in thresholds.items()}
 
-    Sin registrar (la métrica es opcional) se usan ``defaults`` con el multiplicador del
-    perfil activo, en lugar de los umbrales genéricos de una métrica desconocida.
+
+def _risk_thresholds(
+    metric_name: str,
+    defaults: Mapping[str, float],
+    profile: str | None = None,
+) -> dict[str, float]:
+    """Umbrales de riesgo acotados a ``100.0``, respetando configuración y perfil.
+
+    Funciona tanto si la métrica está registrada como en uso aislado
+    (``specific_metrics=[MaintainabilityIndexMetric()]``), respetando overrides de
+    ``ConfigService`` y sin devolver nunca umbrales genéricos ``{5, 10, 15}``.
     """
     config = get_threshold_config()
     if metric_name in get_registry().get_available_metrics():
-        return config.get_thresholds(metric_name)
-    multiplier = config.get_profile_multiplier()
-    return {key: value * multiplier for key, value in defaults.items()}
+        return _cap_risk_thresholds(config.get_thresholds(metric_name, profile=profile))
+    config_service = config._get_config_service()
+    if config_service:
+        custom = config_service.get(f"thresholds.{metric_name}")
+        if custom:
+            try:
+                return _cap_risk_thresholds(config._validate_thresholds(custom))
+            except ValueError:
+                pass
+    multiplier = config.get_profile_multiplier(profile)
+    return _cap_risk_thresholds({key: value * multiplier for key, value in defaults.items()})
 
 
 def _interpret_risk(value: float, component: str | None, thresholds: dict[str, float]) -> str:
     """Nivel de un valor; los componentes en escala MI se convierten antes a riesgo."""
     risk = _risk(value) if component in _MI_COMPONENTS else value
     return level_for_value(risk, thresholds).value
+
+
+def _registered_or_fallback[MetricT: BaseMetric](
+    metric_name: str, expected_type: type[MetricT], fallback: MetricT
+) -> MetricT:
+    """Devuelve la instancia registrada si coincide con ``expected_type``, o ``fallback``.
+
+    Reutilizar las instancias registradas permite compartir la caché de memoización
+    (indexada por ``id(self)``) dentro de ``memoization_scope()`` sin recorridos AST
+    duplicados.
+    """
+    try:
+        metric = get_registry().get_metric(metric_name)
+    except Exception:
+        return fallback
+    return metric if isinstance(metric, expected_type) else fallback
 
 
 @dataclass(frozen=True)
@@ -131,14 +170,46 @@ class _MIInputs:
     cyclomatic: CyclomaticComplexity = field(default_factory=CyclomaticComplexity)
     lines: LinesOfCodeMetric = field(default_factory=LinesOfCodeMetric)
 
+    def _halstead_metric(self) -> HalsteadMetric:
+        return _registered_or_fallback(HalsteadMetric.NAME, HalsteadMetric, self.halstead)
+
+    def _cyclomatic_metric(self) -> CyclomaticComplexity:
+        return _registered_or_fallback(
+            CyclomaticComplexity.NAME, CyclomaticComplexity, self.cyclomatic
+        )
+
+    def _lines_metric(self) -> LinesOfCodeMetric:
+        return _registered_or_fallback(LinesOfCodeMetric.NAME, LinesOfCodeMetric, self.lines)
+
     def measure(self, function: Function) -> dict[str, float]:
         """Volumen, complejidad, SLOC y proporción de comentarios de una función."""
-        halstead = self.halstead.calculate_function(function) or {}
+        halstead = self._halstead_metric().calculate_function(function) or {}
         return {
             "halstead_volume": halstead.get("volume", 0.0),
-            "cyclomatic_complexity": self.cyclomatic.calculate_function(function),
-            "sloc": self.lines.calculate_function(function),
+            "cyclomatic_complexity": self._cyclomatic_metric().calculate_function(function),
+            "sloc": self._lines_metric().calculate_function(function),
             "comment_ratio": _comment_ratio(function),
+        }
+
+    def measure_module(self, module: Module) -> dict[str, float]:
+        """Volumen, complejidad, SLOC y comentarios del código de nivel módulo (scripts)."""
+        node = module.astroid_node
+        if node is None:
+            return {
+                "halstead_volume": 0.0,
+                "cyclomatic_complexity": 1.0,
+                "sloc": float(module.source_lines_of_code),
+                "comment_ratio": _comment_ratio(module),
+            }
+        halstead_metric = self._halstead_metric()
+        counts = halstead_metric._extract_operators_and_operands_from_ast(node)
+        halstead = halstead_metric._calculate_halstead_metrics(*counts)
+        decision_points = self._cyclomatic_metric()._calculate_decision_points_from_ast(node)
+        return {
+            "halstead_volume": halstead.get("volume", 0.0),
+            "cyclomatic_complexity": float(decision_points + 1),
+            "sloc": float(module.source_lines_of_code),
+            "comment_ratio": _comment_ratio(module),
         }
 
 
@@ -212,6 +283,7 @@ class MaintainabilityIndexMetric(BaseMetric):
         "Índice de mantenibilidad normalizado (0-100, mayor es mejor) a partir del "
         "volumen de Halstead, la complejidad ciclomática y las líneas de código."
     )
+    REGISTER_BY_DEFAULT: ClassVar[bool] = False
     # Umbrales sobre el riesgo (100 - MI), de menor es mejor
     DEFAULT_THRESHOLDS = {
         "low": 50.0,
@@ -238,9 +310,8 @@ class MaintainabilityIndexMetric(BaseMetric):
         logger.debug(f"Calculando índice de mantenibilidad para función: {function.name}")
         return _function_result(self._inputs.measure(function))
 
-    def _summary(self, functions: Iterable[Function]) -> dict[str, float]:
-        """Media, peor MI y funciones de riesgo alto de un conjunto de funciones."""
-        results = [self.calculate_function(function) for function in functions]
+    def _summarize_results(self, results: list[dict[str, float]]) -> dict[str, float]:
+        """Media, peor MI y entidades de riesgo alto a partir de resultados individuales."""
         if not results:
             return dict(_EMPTY_SUMMARY)
         indexes = [result["maintainability_index"] for result in results]
@@ -254,8 +325,25 @@ class MaintainabilityIndexMetric(BaseMetric):
             "low_mi_entities": self.count_high_values(_risk(mi) for mi in indexes),
         }
 
+    def _summary(self, functions: Iterable[Function]) -> dict[str, float]:
+        """Media, peor MI y funciones de riesgo alto de un conjunto de funciones."""
+        return self._summarize_results([self.calculate_function(fn) for fn in functions])
+
+    def _module_results(self, module: Module) -> tuple[list[dict[str, float]], int]:
+        """Resultados individuales de MI de un módulo y número de funciones/métodos.
+
+        Si el módulo no define funciones ni métodos pero contiene código ejecutable a
+        nivel de módulo (p. ej. un script procedural), calcula el MI del código del módulo.
+        """
+        functions = [fn for fn in iter_module_functions(module) if not is_overload_function(fn)]
+        if functions:
+            return [self.calculate_function(fn) for fn in functions], len(functions)
+        if module.source_lines_of_code > 0 and module.astroid_node is not None:
+            return [_function_result(self._inputs.measure_module(module))], 0
+        return [], 0
+
     def calculate_class(self, cls: Class) -> dict[str, float]:
-        """Calcula el MI medio de los métodos de una clase.
+        """Calcula el MI medio de los métodos de una clase (excluyendo ``@overload``).
 
         Args:
             cls: Clase a analizar.
@@ -264,10 +352,11 @@ class MaintainabilityIndexMetric(BaseMetric):
             dict[str, float]: Resumen del MI de los métodos y ``method_count``.
         """
         logger.debug(f"Calculando índice de mantenibilidad para clase: {cls.name}")
-        return {**self._summary(cls.methods), "method_count": float(len(cls.methods))}
+        methods = non_overload_methods(cls)
+        return {**self._summary(methods), "method_count": float(len(methods))}
 
     def calculate_module(self, module: Module) -> dict[str, float]:
-        """Calcula el MI medio de las funciones y métodos de un módulo.
+        """Calcula el MI de un módulo (media de sus funciones o MI del script si no hay).
 
         Args:
             module: Módulo a analizar.
@@ -276,11 +365,11 @@ class MaintainabilityIndexMetric(BaseMetric):
             dict[str, float]: Resumen del MI y ``entity_count``.
         """
         logger.debug(f"Calculando índice de mantenibilidad para módulo: {module.name}")
-        functions = list(iter_module_functions(module))
-        return {**self._summary(functions), "entity_count": float(len(functions))}
+        results, function_count = self._module_results(module)
+        return {**self._summarize_results(results), "entity_count": float(function_count)}
 
     def calculate_project(self, project: Project) -> dict[str, float]:
-        """Calcula el MI medio de todas las funciones y métodos del proyecto.
+        """Calcula el MI medio de todas las funciones, métodos y scripts del proyecto.
 
         Args:
             project: Proyecto a analizar.
@@ -289,22 +378,32 @@ class MaintainabilityIndexMetric(BaseMetric):
             dict[str, float]: Resumen del MI, ``total_entities`` y ``module_count``.
         """
         logger.debug(f"Calculando índice de mantenibilidad para proyecto: {project.name}")
-        functions = [
-            function for module in project.modules for function in iter_module_functions(module)
-        ]
+        all_results: list[dict[str, float]] = []
+        total_functions = 0
+        for module in project.modules:
+            module_results, function_count = self._module_results(module)
+            all_results.extend(module_results)
+            total_functions += function_count
         return {
-            **self._summary(functions),
-            "total_entities": float(len(functions)),
+            **self._summarize_results(all_results),
+            "total_entities": float(total_functions),
             "module_count": float(len(project.modules)),
         }
 
-    def get_thresholds(self) -> dict[str, float]:
-        """Umbrales de riesgo: los configurados si la métrica está registrada.
+    def get_thresholds(self, profile: str | None = None) -> dict[str, float]:
+        """Umbrales de riesgo acotados a ``100.0``, respetando perfil y configuración.
 
-        Sin registrar (la métrica es opcional) se usan sus umbrales por defecto con el
-        multiplicador del perfil activo, en lugar de los genéricos.
+        Sin registrar (la métrica es opcional) se usan sus umbrales por defecto (o los
+        personalizados en ``ConfigService``) con el multiplicador del perfil indicado o
+        activo, en lugar de los genéricos.
         """
-        return _risk_thresholds(self.name, self.get_default_thresholds())
+        return _risk_thresholds(self.name, self.get_default_thresholds(), profile=profile)
+
+    def get_thresholds_for_entity(
+        self, entity_type: str | None = None, profile: str | None = None
+    ) -> dict[str, float]:
+        """Umbrales de riesgo para ``entity_type`` con ``profile`` (o el activo)."""
+        return self.get_thresholds(profile=profile)
 
     def interpret(
         self,

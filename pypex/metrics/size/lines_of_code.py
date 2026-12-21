@@ -1,10 +1,10 @@
 """Módulo para calcular métricas de líneas de código."""
 
+from pypex.metrics._ast_utils import non_overload_methods
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.metrics.thresholds import ComplexityLevel, get_threshold_config, level_for_value
 from pypex.parser.code_entities import (
     Class,
-    CodeEntity,
     Function,
     Module,
     Project,
@@ -21,17 +21,19 @@ _PROJECT_ENTITY_TYPES = frozenset({"project", "proyecto"})
 # Escala de los valores que no son un tamaño comparable con umbrales de SLOC
 _UNSCALED = "unscaled"
 
-# Componentes que son proporciones (0.0-1.0) o densidades, no tamaños: no se comparan con
-# ningún umbral de líneas.
+# Componentes que no son comparables con una única escala de tamaño: proporciones/densidades
+# (0.0-1.0) y ``avg_entity_sloc``, que promedia funciones y clases mezcladas (cuyos umbrales
+# difieren en un orden de magnitud).
 _RATIO_COMPONENTS = frozenset({"documentation_ratio", "comment_ratio", "import_density"})
+_UNSCALED_COMPONENTS = _RATIO_COMPONENTS | frozenset({"avg_entity_sloc"})
 
 # Escala de umbrales con la que se interpreta un valor: la primera regla cuyo tipo de
 # entidad o componente coincide decide. Los componentes por función (medias y máximos de
 # métodos) usan la escala de función aunque se informen en una clase o un módulo, y los
 # componentes por módulo de un proyecto, la de módulo.
 _SCALE_RULES: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = (
-    (_UNSCALED, frozenset(), _RATIO_COMPONENTS),
-    ("function", frozenset(), frozenset({"avg_method_sloc", "max_method_sloc", "avg_entity_sloc"})),
+    (_UNSCALED, frozenset(), _UNSCALED_COMPONENTS),
+    ("function", frozenset(), frozenset({"avg_method_sloc", "max_method_sloc"})),
     ("class", _CLASS_ENTITY_TYPES, frozenset({"class_sloc", "methods_sloc"})),
     ("module", frozenset(), frozenset({"avg_module_sloc", "max_module_sloc"})),
     # Los totales de un proyecto suman todos sus módulos: no hay umbral de tamaño para
@@ -265,15 +267,19 @@ class LinesOfCodeMetric(BaseMetric):
 
         # Agregación de métricas de métodos. El SLOC de la clase ya incluye el de
         # sus métodos y sus clases internas, así que el SLOC propio se obtiene por
-        # diferencia.
-        method_slocs = [method.source_lines_of_code for method in cls.methods]
-        total_methods_sloc = sum(method_slocs)
+        # diferencia usando todos los métodos físicos (incluidos stubs @overload).
+        # Para la media y el máximo por método se excluyen las declaraciones @overload
+        # para no sesgar las estadísticas con firmas sin cuerpo.
+        total_methods_sloc = sum(method.source_lines_of_code for method in cls.methods)
         inner_classes_sloc = sum(inner.source_lines_of_code for inner in cls.inner_classes)
         class_sloc = max(0, total_sloc - total_methods_sloc - inner_classes_sloc)
 
+        real_methods = non_overload_methods(cls)
+        real_method_slocs = [method.source_lines_of_code for method in real_methods]
+
         # Cálculos agregados
-        avg_method_sloc = total_methods_sloc / len(cls.methods) if cls.methods else 0.0
-        max_method_sloc = max(method_slocs) if method_slocs else 0.0
+        avg_method_sloc = sum(real_method_slocs) / len(real_methods) if real_methods else 0.0
+        max_method_sloc = max(real_method_slocs) if real_method_slocs else 0.0
 
         # Ratios de calidad
         doc_ratio = class_dloc / total_sloc if total_sloc > 0 else 0.0
@@ -424,27 +430,6 @@ class LinesOfCodeMetric(BaseMetric):
             "import_density": total_imports / total_loc if total_loc > 0 else 0.0,
         }
 
-    def calculate(self, entity: CodeEntity) -> float | dict[str, float]:
-        """Calcula la métrica para una entidad específica delegando al método apropiado.
-
-        Args:
-            entity: Entidad de código a analizar.
-
-        Returns:
-            float: Valor de la métrica para la entidad.
-        """
-        if isinstance(entity, Function):
-            return self.calculate_function(entity)
-        elif isinstance(entity, Class):
-            return self.calculate_class(entity)
-        elif isinstance(entity, Module):
-            return self.calculate_module(entity)
-        elif isinstance(entity, Project):
-            return self.calculate_project(entity)
-        else:
-            logger.warning(f"Tipo de entidad no soportado: {type(entity)}")
-            return 0.0
-
     @staticmethod
     def aggregate_result(
         result: float | dict[str, float] | None, entity_type: str | None = None
@@ -457,15 +442,23 @@ class LinesOfCodeMetric(BaseMetric):
     def get_module_thresholds(self) -> dict[str, float]:
         return {"low": 500.0, "medium": 1500.0, "high": 3000.0}
 
-    def get_thresholds_for_entity(self, entity_type: str | None = None) -> dict[str, float]:
+    def get_thresholds_for_entity(
+        self, entity_type: str | None = None, profile: str | None = None
+    ) -> dict[str, float]:
+        base_thresholds = get_threshold_config().get_thresholds(self.name, profile=profile)
         if entity_type in _CLASS_ENTITY_TYPES:
-            thresholds = self.get_class_thresholds()
+            entity_defaults = self.get_class_thresholds()
         elif entity_type in _MODULE_ENTITY_TYPES:
-            thresholds = self.get_module_thresholds()
+            entity_defaults = self.get_module_thresholds()
         else:
-            return self.get_thresholds()
-        multiplier = get_threshold_config().get_profile_multiplier()
-        return {key: value * multiplier for key, value in thresholds.items()}
+            return base_thresholds
+        func_defaults = self.get_default_thresholds()
+        return {
+            key: (entity_defaults[key] * base_thresholds[key]) / func_defaults[key]
+            if func_defaults[key] > 0
+            else base_thresholds[key]
+            for key in ("low", "medium", "high")
+        }
 
     def interpret(
         self,

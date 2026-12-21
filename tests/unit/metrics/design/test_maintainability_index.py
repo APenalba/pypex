@@ -247,15 +247,132 @@ class TestClassModuleProject:
     def test_low_mi_entities_counts_risky_functions(self, metric, module, monkeypatch):
         # Con un umbral de riesgo medium de 0, toda función cuenta como de riesgo
         monkeypatch.setattr(
-            metric, "get_thresholds", lambda: {"low": 0.0, "medium": 0.0, "high": 0.0}
+            metric, "get_thresholds", lambda profile=None: {"low": 0.0, "medium": 0.0, "high": 0.0}
         )
         assert metric.calculate_module(module)["low_mi_entities"] == 5.0
+
+    def test_class_excludes_overload_stubs(self, metric):
+        source = textwrap.dedent(
+            """
+            from typing import overload
+
+            class Service:
+                @overload
+                def compute(self, x: int) -> int: ...
+                @overload
+                def compute(self, x: str) -> str: ...
+                def compute(self, x):
+                    total = 0
+                    for i in range(10):
+                        if i > 3:
+                            total += i
+                    return total
+            """
+        )
+        tree = astroid.parse(source, module_name="overloaded")
+        mod = AstroidNodeVisitor(tree, "", source.splitlines(keepends=True)).analyze()
+        cls = mod.classes[0]
+        real_method = [m for m in cls.methods if not m.decorators][0]
+
+        cls_result = metric.calculate_class(cls)
+        method_result = metric.calculate_function(real_method)
+
+        assert cls_result["method_count"] == 1.0
+        assert cls_result["maintainability_index"] == method_result["maintainability_index"]
+
+    def test_procedural_script_module_without_functions_computes_real_mi(self, metric):
+        script = textwrap.dedent(
+            """
+            # Script procedural sin funciones
+            total = 0
+            items = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            for item in items:
+                if item % 2 == 0 and item > 2:
+                    total += item * 3
+                elif item == 1:
+                    total -= 1
+                else:
+                    total += item
+            result = total * 2 if total > 10 else 0
+            """
+        )
+        tree = astroid.parse(script, module_name="script")
+        mod = AstroidNodeVisitor(tree, "", script.splitlines(keepends=True)).analyze()
+
+        result = metric.calculate_module(mod)
+
+        assert result["entity_count"] == 0.0
+        assert result["maintainability_index"] < 100.0
+        assert result["min_maintainability_index"] == result["maintainability_index"]
+        assert result["maintainability_risk"] == round(100.0 - result["maintainability_index"], 2)
+        assert result["mi_with_comments"] > result["maintainability_index"]
+
+        project_result = metric.calculate_project(Project(name="scripts", modules=[mod]))
+        assert project_result["maintainability_index"] == result["maintainability_index"]
+        assert project_result["total_entities"] == 0.0
+        assert project_result["module_count"] == 1.0
+
+    def test_comment_only_module_remains_empty_summary(self, metric):
+        comment_only = "# Solo comentarios\n# Nada ejecutable\n"
+        tree = astroid.parse(comment_only, module_name="comments")
+        mod = AstroidNodeVisitor(tree, "", comment_only.splitlines(keepends=True)).analyze()
+
+        result = metric.calculate_module(mod)
+
+        assert result["maintainability_index"] == 100.0
+        assert result["entity_count"] == 0.0
+
+    def test_memoization_reuses_registered_halstead_and_cyclomatic(self, module, monkeypatch):
+        from pypex.metrics import MetricsEngine
+
+        registry = get_registry()
+        halstead = registry.get_metric("halstead")
+        cyclomatic = registry.get_metric("cyclomatic_complexity")
+        mi = MaintainabilityIndexMetric()
+
+        halstead_walks = 0
+        cc_walks = 0
+        orig_halstead = halstead._extract_operators_and_operands_from_ast
+        orig_cc = cyclomatic._calculate_decision_points_from_ast
+
+        def spy_halstead(node):
+            nonlocal halstead_walks
+            halstead_walks += 1
+            return orig_halstead(node)
+
+        def spy_cc(node):
+            nonlocal cc_walks
+            cc_walks += 1
+            return orig_cc(node)
+
+        monkeypatch.setattr(halstead, "_extract_operators_and_operands_from_ast", spy_halstead)
+        monkeypatch.setattr(cyclomatic, "_calculate_decision_points_from_ast", spy_cc)
+
+        fn = _function(module, "branchy")
+        engine = MetricsEngine(specific_metrics=[halstead, cyclomatic, mi])
+        with engine.memoization_scope():
+            res = engine.calculate_all(fn)
+
+        assert "maintainability_index" in res.metrics
+        assert halstead_walks == 1
+        assert cc_walks == 1
 
 
 class TestThresholdsAndInterpretation:
     def test_not_registered_by_default(self):
+        from pypex.metrics.registry import MetricsRegistry
+
+        assert MaintainabilityIndexMetric.REGISTER_BY_DEFAULT is False
         assert "maintainability_index" not in get_registry().get_available_metrics()
         assert all(cls != "MaintainabilityIndexMetric" for _, cls in _DEFAULT_METRICS)
+
+        # discover_metrics() respeta REGISTER_BY_DEFAULT = False
+        isolated = object.__new__(MetricsRegistry)
+        isolated._metrics = {}
+        isolated._initialized = True
+        isolated.discover_metrics("pypex.metrics.design")
+        assert "maintainability_index" not in isolated.get_available_metrics()
+        assert "design_complexity" in isolated.get_available_metrics()
 
     def test_exported_from_packages(self):
         assert DesignExport is MaintainabilityIndexMetric
@@ -268,6 +385,36 @@ class TestThresholdsAndInterpretation:
         get_threshold_config().set_active_profile("strict")
         multiplier = get_threshold_config().get_profile_multiplier()
         assert metric.get_thresholds()["medium"] == pytest.approx(62.0 * multiplier)
+
+    def test_permissive_thresholds_are_capped_at_one_hundred(self, metric):
+        # Sin registrar y sin mutar el perfil global
+        config = get_threshold_config()
+        assert config.active_profile == "normal"
+
+        permissive = metric.get_thresholds(profile="permissive")
+        assert permissive == {"low": 75.0, "medium": 93.0, "high": 100.0}
+        assert config.active_profile == "normal"
+
+        # También con perfil activo global y tras registrar: MI=0 (riesgo=100) alcanza Muy Alta
+        config.set_active_profile("permissive")
+        assert metric.get_thresholds()["high"] == 100.0
+        assert metric.interpret(0.0, "maintainability_index") == ComplexityLevel.VERY_HIGH.value
+        assert metric.interpret(100.0, "maintainability_risk") == ComplexityLevel.VERY_HIGH.value
+
+        get_registry().register_metric(metric)
+        assert metric.get_thresholds()["high"] == 100.0
+        assert metric.get_thresholds_for_entity("function", profile="strict") == {
+            "low": 35.0,
+            "medium": 43.4,
+            "high": 56.0,
+        }
+
+    def test_unregistered_honors_custom_config_thresholds(self, metric):
+        get_threshold_config().set_thresholds(
+            "maintainability_index", {"low": 15.0, "medium": 30.0, "high": 45.0}
+        )
+        assert "maintainability_index" not in get_registry().get_available_metrics()
+        assert metric.get_thresholds() == {"low": 15.0, "medium": 30.0, "high": 45.0}
 
     def test_registered_uses_threshold_config(self, metric):
         get_registry().register_metric(metric)

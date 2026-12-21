@@ -1,34 +1,30 @@
 """Módulo para calcular métricas de conteo de parámetros."""
 
-from pypex.metrics._ast_utils import is_staticmethod
+from pypex.metrics._ast_utils import is_staticmethod, non_overload_methods
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.parser.code_entities import (
     Class,
-    CodeEntity,
     Function,
-    Module,
-    Project,
 )
 from pypex.services.logging_service import get_logger
 
 logger = get_logger(__name__)
 
 
-# Clases de parámetro que nunca reciben la instancia ni la clase: ``*self``, ``**cls`` y
-# los de solo palabra clave (``def m(*, self=None)``).
+# Clases de parámetro que nunca reciben la instancia ni la clase: ``*args``, ``**kwargs`` y
+# los de solo palabra clave (``def m(*, x=None)``).
 _NON_RECEIVER_FLAGS = ("is_variadic_positional", "is_variadic_keyword", "is_keyword_only")
 
 
-def _is_receiver_parameter(parameter) -> bool:
-    """Indica si el parámetro es el receptor ``self``/``cls``.
+def _is_receiver_parameter(parameter: object) -> bool:
+    """Indica si el primer parámetro puede recibir la instancia o la clase implícita.
 
-    Python solo pasa el receptor como primer argumento posicional, así que un ``self`` o
-    ``cls`` variádico (``*self``, ``**cls``) o de solo palabra clave (``*, cls=None``)
-    es un parámetro más de la interfaz.
+    Python pasa el receptor como primer argumento posicional en todo método no estático
+    (sin depender del nombre: ``self``, ``cls``, ``mcs``, ``mcls``, ``this``...), así que
+    solo se descarta si es posicional y no es variádico (``*args``, ``**kwargs``) ni de
+    solo palabra clave (``*, x=None``).
     """
-    name = parameter.name if hasattr(parameter, "name") else str(parameter)
-    is_positional = not any(getattr(parameter, flag, False) for flag in _NON_RECEIVER_FLAGS)
-    return is_positional and name in ("self", "cls")
+    return not any(getattr(parameter, flag, False) for flag in _NON_RECEIVER_FLAGS)
 
 
 class ParameterCountMetric(BaseMetric):
@@ -244,8 +240,9 @@ class ParameterCountMetric(BaseMetric):
     def _effective_parameters(self, function: Function, *, as_method: bool | None = None) -> list:
         """Devuelve los parámetros que cuentan para la interfaz de la función.
 
-        En métodos (salvo ``@staticmethod``) se excluye el primer parámetro si es
-        ``self`` o ``cls``. En funciones libres y estáticas no se descarta nada.
+        En métodos no estáticos se excluye el primer parámetro posicional (el receptor
+        implícito, cualquiera que sea su nombre: ``self``, ``cls``, ``mcs``...). En
+        funciones libres y ``@staticmethod`` se cuentan todos los parámetros.
 
         Args:
             function: Función o método a analizar.
@@ -282,8 +279,8 @@ class ParameterCountMetric(BaseMetric):
     def calculate_class(self, cls: Class) -> dict[str, float]:
         """Calcula estadísticas de conteo de parámetros para una clase.
 
-        Analiza los parámetros de todos los métodos de la clase, con especial
-        atención al constructor. Proporciona estadísticas útiles pero no suma total.
+        Analiza los parámetros de todos los métodos implementados de la clase (excluyendo
+        declaraciones stub ``@overload``), con especial atención al constructor.
 
         Args:
             cls: Clase a analizar.
@@ -293,7 +290,8 @@ class ParameterCountMetric(BaseMetric):
         """
         logger.debug(f"Calculando conteo de parámetros para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "avg_parameters": 0.0,
                 "max_parameters": 0.0,
@@ -306,8 +304,8 @@ class ParameterCountMetric(BaseMetric):
         method_param_counts = []
         constructor_params = 0
 
-        for method in cls.methods:
-            # Analizar parámetros del método (excluyendo 'self'/'cls')
+        for method in methods:
+            # Analizar parámetros del método (excluyendo el receptor implícito)
             method_param_count = len(self._effective_parameters(method, as_method=True))
             method_param_counts.append(method_param_count)
 
@@ -321,32 +319,11 @@ class ParameterCountMetric(BaseMetric):
             "max_parameters": float(max(method_param_counts)),
             "min_parameters": float(min(method_param_counts)),
             "constructor_parameters": float(constructor_params),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "methods_with_many_params": self.count_high_values(method_param_counts),
         }
 
         return result
-
-    def calculate(self, entity: CodeEntity) -> float | dict[str, float] | None:
-        """Calcula la métrica para una entidad específica delegando al método apropiado.
-
-        Args:
-            entity: Entidad de código a analizar.
-
-        Returns:
-            Optional[float]: Valor de la métrica, o None si no aplica (módulos,
-                proyectos y entidades no soportadas).
-        """
-        if isinstance(entity, Function):
-            return self.calculate_function(entity)
-        elif isinstance(entity, Class):
-            return self.calculate_class(entity)
-        elif isinstance(entity, (Module, Project)):
-            # El conteo de parámetros no se agrega a módulos ni proyectos
-            return None
-        else:
-            logger.warning(f"Tipo de entidad no soportado: {type(entity)}")
-            return None
 
     @staticmethod
     def aggregate_result(

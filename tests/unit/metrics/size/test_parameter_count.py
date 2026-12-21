@@ -5,6 +5,7 @@ Tests básicos pero robustos que verifican la funcionalidad core de la métrica.
 
 import pytest
 
+from pypex.metrics.base import InvalidEntityError
 from pypex.metrics.size.parameter_count import ParameterCountMetric
 from pypex.parser.code_entities import (
     Class,
@@ -217,8 +218,99 @@ class TestParameterCountSelfClsHandling:
         assert self.metric.calculate_function(method) == 2.0
 
     def test_non_first_self_is_kept(self):
+        # En un método no estático, el primer parámetro posicional ('a') es el receptor implícito
+        # y el segundo ('self') cuenta como parámetro normal.
         method = _function("m", _params("a", "self"), is_method=True)
+        assert self.metric.calculate_function(method) == 1.0
+
+    @pytest.mark.parametrize(
+        ("receiver", "decorators"),
+        [
+            ("this", []),
+            ("instance", []),
+            ("mcs", []),
+            ("mcls", []),
+            ("metacls", [DecoratorEntity(name="classmethod")]),
+            ("klass", [DecoratorEntity(name="classmethod")]),
+        ],
+    )
+    def test_any_first_positional_receiver_name_is_excluded(self, receiver, decorators):
+        method = _function("m", _params(receiver, "x", "y"), is_method=True, decorators=decorators)
         assert self.metric.calculate_function(method) == 2.0
+
+    def test_positional_only_custom_receiver_is_excluded(self):
+        params = [
+            Parameter(name="this", is_positional_only=True),
+            Parameter(name="x", is_positional_only=True),
+            Parameter(name="y"),
+        ]
+        method = _function("m", params, is_method=True)
+        assert self.metric.calculate_function(method) == 2.0
+
+    def test_metaclass_and_staticmethod_from_parsed_source(self):
+        import astroid
+
+        from pypex.parser.astroid_visitor import AstroidNodeVisitor
+
+        source = (
+            "class Meta(type):\n"
+            "    def __new__(mcs, name, bases, ns):\n"
+            "        return super().__new__(mcs, name, bases, ns)\n"
+            "    def helper(mcls, x):\n"
+            "        return x\n"
+            "    @staticmethod\n"
+            "    def static(mcs, x):\n"
+            "        return x\n"
+        )
+        module = AstroidNodeVisitor(astroid.parse(source), "").analyze()
+        cls = module.classes[0]
+        by_name = {m.name: self.metric.calculate_function(m) for m in cls.methods}
+        assert by_name == {"__new__": 3.0, "helper": 1.0, "static": 2.0}
+
+    def test_class_excludes_overload_stubs(self):
+        import astroid
+
+        from pypex.parser.astroid_visitor import AstroidNodeVisitor
+
+        source = (
+            "from typing import overload\n"
+            "\n"
+            "class Service:\n"
+            "    @overload\n"
+            "    def __init__(self, x: int) -> None: ...\n"
+            "    @overload\n"
+            "    def __init__(self, x: int, y: int) -> None: ...\n"
+            "    def __init__(self, x, y=None, z=None):\n"
+            "        pass\n"
+            "    @overload\n"
+            "    def run(self, a: int) -> int: ...\n"
+            "    def run(self, a, b=0):\n"
+            "        return a\n"
+        )
+        module = AstroidNodeVisitor(astroid.parse(source), "").analyze()
+        result = self.metric.calculate_class(module.classes[0])
+
+        assert result["method_count"] == 2.0
+        assert result["constructor_parameters"] == 3.0
+        assert result["max_parameters"] == 3.0
+        assert result["min_parameters"] == 2.0
+        assert result["avg_parameters"] == 2.5
+
+    def test_class_with_only_overload_stubs_is_empty(self):
+        cls = Class(
+            name="StubOnly",
+            methods=[
+                _function(
+                    "f",
+                    _params("self", "a", "b"),
+                    is_method=True,
+                    decorators=[DecoratorEntity(name="overload")],
+                )
+            ],
+        )
+        result = self.metric.calculate_class(cls)
+        assert result["method_count"] == 0.0
+        assert result["avg_parameters"] == 0.0
 
     def test_variadic_first_parameter_is_kept(self):
         args = Parameter(name="self", is_variadic_positional=True)
@@ -312,7 +404,7 @@ class TestParameterCountSelfClsHandling:
 
 
 class TestParameterCountCalculateDispatch:
-    """calculate() devuelve None cuando la métrica no aplica."""
+    """calculate() sigue el contrato de BaseMetric."""
 
     def setup_method(self):
         self.metric = ParameterCountMetric()
@@ -321,14 +413,18 @@ class TestParameterCountCalculateDispatch:
     def test_module_returns_none(self):
         assert self.metric.calculate(Module(name="m")) is None
 
-    def test_project_returns_none(self):
-        assert self.metric.calculate(Project(name="p")) is None
+    def test_project_raises_invalid_entity_error(self):
+        project = Project(name="p")
+        with pytest.raises(InvalidEntityError):
+            self.metric.calculate(project)
+        assert self.metric.calculate_project(project) is None
 
-    def test_unsupported_entity_returns_none(self):
+    def test_unsupported_entity_raises_invalid_entity_error(self):
         class Other:
             name = "other"
 
-        assert self.metric.calculate(Other()) is None  # type: ignore[arg-type]
+        with pytest.raises(InvalidEntityError):
+            self.metric.calculate(Other())  # type: ignore[arg-type]
 
     def test_function_and_class_return_values(self):
         method = _function("m", _params("self", "a"), is_method=True)
@@ -342,7 +438,6 @@ class TestParameterCountCalculateDispatch:
 
     def test_aggregated_value_is_zero_for_none(self):
         assert self.metric.get_aggregated_value(Module(name="m")) == 0.0
-        assert self.metric.get_aggregated_value(Project(name="p")) == 0.0
 
 
 class TestParameterCountEdgeCases:

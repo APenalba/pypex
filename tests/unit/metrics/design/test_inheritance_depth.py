@@ -179,6 +179,18 @@ class TestClassDepth:
 
         assert result == {"dit": 2.0, "direct_bases": 1.0, "ancestors": 2.0}
 
+    def test_without_ast_or_mro_falls_back_to_class_inheritance_depth(self):
+        cls = Class(name="Legacy", base_classes=["pkg.Base", "pkg.Base"], inheritance_depth=3)
+
+        result = self.metric.calculate_class(cls)
+
+        assert result == {"dit": 3.0, "direct_bases": 1.0, "ancestors": 0.0}
+
+    @pytest.mark.parametrize("name", ["Root", "Child", "GrandChild", "ExplicitObject", "MyError"])
+    def test_aligns_with_class_inheritance_depth_on_single_inheritance(self, name):
+        cls = _class(name)
+        assert self.metric.calculate_class(cls)["dit"] == float(cls.inheritance_depth)
+
     def test_cyclic_hierarchy_does_not_recurse_forever(self):
         module = _module("class A(B):\n    pass\n\nclass B(A):\n    pass\n")
 
@@ -217,3 +229,37 @@ class TestModuleAndProjectSummary:
         assert result["class_count"] == 6.0  # 2 + 4 clases
         assert result["avg_dit"] == pytest.approx((0 + 1 + 0 + 1 + 2 + 3) / 6)
         assert result["deep_classes"] == 0.0
+
+    def test_module_and_project_recurse_into_inner_classes(self):
+        source = """
+        class Base:
+            pass
+
+        class Level1(Base):
+            pass
+
+        class Outer:
+            class Nested(Level1):
+                class DeepNested(Exception):
+                    pass
+
+            def make(self):
+                class LocalInMethod(Level1):
+                    pass
+                return LocalInMethod
+
+        def factory():
+            class LocalInFunction(Base):
+                pass
+            return LocalInFunction
+        """
+        module = _module(source)
+        # Base(0), Level1(1), Outer(0), Nested(2), DeepNested(2), LocalInMethod(2), LocalInFunction(1)
+        mod_result = self.metric.calculate_module(module)
+        assert mod_result["class_count"] == 7.0
+        assert mod_result["max_dit"] == 2.0
+        assert mod_result["avg_dit"] == pytest.approx((0 + 1 + 0 + 2 + 2 + 2 + 1) / 7)
+
+        project = Project(name="nested_project", modules=[module])
+        proj_result = self.metric.calculate_project(project)
+        assert proj_result == mod_result
