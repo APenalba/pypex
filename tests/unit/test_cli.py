@@ -27,16 +27,6 @@ from pypex.services.config_service import get_config
 from pypex.services.logging_service import FallbackPresentationService, RichPresentationService
 
 
-@pytest.fixture(autouse=True)
-def _reset_global_cli_state():
-    """El CLI modifica ConfigService y ThresholdConfig, que son singletons."""
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-
-
 @pytest.fixture
 def temp_config_dir(tmp_path):
     """Crea un directorio temporal para archivos de configuración."""

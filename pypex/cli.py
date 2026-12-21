@@ -42,7 +42,7 @@ Ejemplos de uso:
 
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -61,15 +61,25 @@ from pypex.core.results import (
 )
 from pypex.core.results_processor import ResultsProcessor
 from pypex.metrics import get_registry
-from pypex.metrics.thresholds import get_threshold_config
+from pypex.metrics.thresholds import get_threshold_config, reset_threshold_config
 from pypex.parser.ast_parser import ASTParser
 from pypex.reporters import ReporterRegistry
-from pypex.services.config_service import discover_config_file, get_config, parse_config_file
+from pypex.services.config_service import (
+    ConfigError,
+    discover_config_file,
+    get_config,
+    read_config_file,
+    resolve_config_paths,
+    unknown_config_keys,
+    validate_config,
+)
 from pypex.services.logging_service import (
     configure_logging,
     configure_presentation_service,
+    escape_markup,
     get_logger,
     get_presentation_service,
+    reset_logging,
 )
 
 logger = get_logger(__name__)
@@ -95,32 +105,12 @@ _MIN_LEVEL_SETTINGS = {"sarif": "sarif_min_level", "junit": "junit_min_level"}
 _GATE_DETAIL_LIMIT = 5
 
 
-def _parse_config_file(config_file: Path, config_path: str) -> Any:
-    """Lee el contenido JSON, YAML o TOML (``[tool.pypex]``) del archivo de configuración.
-
-    Raises:
-        click.ClickException: Si el archivo no se puede leer o parsear.
-    """
-    try:
-        # YAML es el formato por defecto para cualquier extensión distinta de .json/.toml
-        data = parse_config_file(config_file)
-    except (yaml.YAMLError, ValueError) as e:
-        # Incluye JSONDecodeError, TOMLDecodeError y un .toml sin [tool.pypex]
-        raise click.ClickException(
-            f"Error al parsear archivo de configuración {config_path}: {e}"
-        ) from e
-    except Exception as e:
-        raise click.ClickException(
-            f"Error al leer archivo de configuración {config_path}: {e}"
-        ) from e
-    # Solo un YAML vacío (None) equivale a "sin opciones"; ``[]``, ``false``, ``0`` o
-    # ``""`` no son un diccionario y los rechaza load_config_file()
-    is_yaml = config_file.suffix.lower() not in (".json", ".toml")
-    return {} if data is None and is_yaml else data
-
-
 def load_config_file(config_path: str) -> dict:
     """Carga un archivo de configuración YAML, JSON o TOML (tabla ``[tool.pypex]``).
+
+    Usa la misma lectura que ``ConfigService.load_from_file``
+    (``config_service.read_config_file``), sin validar los tipos
+    (``validate_config_types``) ni resolver las rutas.
 
     Args:
         config_path: Ruta al archivo de configuración.
@@ -131,135 +121,45 @@ def load_config_file(config_path: str) -> dict:
     Raises:
         click.ClickException: Si hay error al cargar el archivo.
     """
-    config_file = Path(config_path)
-
-    if not config_file.exists():
-        raise click.ClickException(f"Archivo de configuración no encontrado: {config_path}")
-
-    config = _parse_config_file(config_file, config_path)
-    if not isinstance(config, dict):
+    try:
+        return read_config_file(Path(config_path))
+    except FileNotFoundError as e:
+        raise click.ClickException(f"Archivo de configuración no encontrado: {config_path}") from e
+    except ConfigError as e:
         raise click.ClickException(
             f"El archivo de configuración {config_path} debe contener un diccionario de opciones"
-        )
-    return config
-
-
-_STR_CONFIG_KEYS = (
-    "output_path",
-    "output",
-    "output_format",
-    "format",
-    "thresholds_profile",
-    "verbosity",
-    "log_file",
-    "fail_on",
-    "sarif_min_level",
-    "junit_min_level",
-)
-_STR_LIST_CONFIG_KEYS = ("ignore_patterns", "metrics", "exclude_metrics")
-
-
-def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _is_str_list(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
-
-
-def _is_str(value: Any) -> bool:
-    return isinstance(value, str)
-
-
-def _is_dict(value: Any) -> bool:
-    return isinstance(value, dict)
-
-
-def _is_bool(value: Any) -> bool:
-    return isinstance(value, bool)
-
-
-def _is_non_empty_str(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _is_score(value: Any) -> bool:
-    """Número (no booleano) finito entre 0 y 100."""
-    is_number = isinstance(value, int | float) and not isinstance(value, bool)
-    return is_number and math.isfinite(value) and 0 <= value <= 100
-
-
-# (clave, tipo esperado para el mensaje, comprobación), en el orden en que se validan
-_CONFIG_TYPE_RULES: tuple[tuple[str, str, Callable[[Any], bool]], ...] = (
-    ("max_file_size", "un entero positivo", _is_positive_int),
-    ("jobs", "un entero positivo", _is_positive_int),
-    *((key, "una lista de cadenas", _is_str_list) for key in _STR_LIST_CONFIG_KEYS),
-    *((key, "una cadena de texto", _is_str) for key in _STR_CONFIG_KEYS),
-    ("min_score", "un número entre 0 y 100", _is_score),
-    ("strict_parse", "un booleano (true/false)", _is_bool),
-    ("cache_dir", "una ruta de directorio (cadena no vacía)", _is_non_empty_str),
-    ("thresholds", "un diccionario", _is_dict),
-    ("logging", "un diccionario", _is_dict),
-)
-
-# Claves admitidas en la sección ``logging`` del archivo de configuración
-_LOGGING_LEVEL_KEYS = ("console_level", "file_level")
-_LOGGING_KEYS = (*_LOGGING_LEVEL_KEYS, "format", "date_format")
-
-
-def _logging_entry_error(key: Any, value: Any, valid_levels: dict[str, int]) -> str | None:
-    """Motivo por el que una entrada de la sección ``logging`` no es válida, o None."""
-    if key not in _LOGGING_KEYS:
-        error = f"clave desconocida {key!r} (claves válidas: {', '.join(_LOGGING_KEYS)})"
-    elif value is None:
-        error = None
-    elif not isinstance(value, str):
-        error = f"'{key}' debe ser una cadena de texto (recibido {type(value).__name__})"
-    elif key in _LOGGING_LEVEL_KEYS and value.upper() not in valid_levels:
-        error = f"'{key}' no es un nivel de logging válido: {value!r}"
-    else:
-        error = None
-    return error
-
-
-def _logging_section_error(section: dict[Any, Any]) -> str | None:
-    """Motivo por el que la sección ``logging`` no es válida, o None si lo es.
-
-    Solo admite las claves de ``_LOGGING_KEYS`` con valores de texto (o nulos); los
-    niveles deben ser nombres de nivel de ``logging`` (``DEBUG``, ``INFO``...).
-    """
-    valid_levels = logging.getLevelNamesMapping()
-    errors = (_logging_entry_error(key, value, valid_levels) for key, value in section.items())
-    return next((error for error in errors if error is not None), None)
+        ) from e
+    except (yaml.YAMLError, ValueError) as e:
+        # Incluye JSONDecodeError, TOMLDecodeError, UnicodeDecodeError y un .toml sin
+        # [tool.pypex]
+        raise click.ClickException(
+            f"Error al parsear archivo de configuración {config_path}: {e}"
+        ) from e
+    except Exception as e:
+        raise click.ClickException(
+            f"Error al leer archivo de configuración {config_path}: {e}"
+        ) from e
 
 
 def validate_config_types(config: dict[str, Any], config_path: str) -> None:
-    """Valida los tipos de los campos de un archivo de configuración.
+    """Valida los tipos y la estructura de los campos de un archivo de configuración.
 
-    Los valores nulos se consideran "no definidos" y se aceptan.
+    Es ``config_service.validate_config`` (la misma validación que
+    ``ConfigService.load_from_file``): los valores nulos se aceptan, los booleanos son
+    estrictos (``"false"`` no es ``true``) y cada métrica de ``thresholds`` debe tener
+    ``low``/``medium``/``high`` numéricos y ordenados.
 
     Args:
         config: Configuración cargada del archivo.
         config_path: Ruta del archivo (solo para los mensajes de error).
 
     Raises:
-        click.ClickException: Si algún campo tiene un tipo inválido.
+        click.ClickException: Si algún campo tiene un tipo o valor inválido.
     """
-    for key, expected, is_valid in _CONFIG_TYPE_RULES:
-        value = config.get(key)
-        if value is not None and not is_valid(value):
-            raise click.ClickException(
-                f"Configuración inválida en {config_path}: '{key}' debe ser {expected} "
-                f"(recibido {type(value).__name__}: {value!r})"
-            )
-
-    logging_section = config.get("logging")
-    if logging_section is not None:
-        error = _logging_section_error(logging_section)
-        if error is not None:
-            raise click.ClickException(
-                f"Configuración inválida en {config_path}: sección 'logging': {error}"
-            )
+    try:
+        validate_config(config, config_path)
+    except ConfigError as e:
+        raise click.ClickException(str(e)) from e
 
 
 def _require_known_metrics(requested: list[str], available: list[str], error: str) -> None:
@@ -341,15 +241,16 @@ def main(verbose: bool, log_file: str | None = None):
     • Interfaz rica con colores y tablas (Rich) o texto plano
 
     \b
-    📊 MÉTRICAS DISPONIBLES:
+    📊 MÉTRICAS DISPONIBLES (18):
     • Complejidad Ciclomática        • Complejidad Cognitiva
     • Profundidad de Anidamiento     • Conteo de Parámetros
-    • Complejidad Esencial          • Complejidad Lógica
-    • Complejidad de Comprensiones  • Manejo de Excepciones
-    • Complejidad de Generadores    • Complejidad de Diseño
-    • Líneas de Código              • Acoplamiento Fan-In/Out
-    • Cohesión LCOM4               • Profundidad de Comprensiones
-    • Métricas de Halstead         • Acoplamiento Avanzado
+    • Complejidad Esencial           • Complejidad Lógica
+    • Complejidad de Comprensiones   • Manejo de Excepciones
+    • Complejidad de Generadores     • Complejidad de Diseño
+    • Líneas de Código               • Acoplamiento Fan-In/Out
+    • Cohesión LCOM4                 • Profundidad de Comprensiones
+    • Métricas de Halstead           • Acoplamiento Avanzado
+    • Métrica ABC                    • Profundidad de Herencia
 
     \b
     🚀 EJEMPLOS RÁPIDOS:
@@ -362,6 +263,12 @@ def main(verbose: bool, log_file: str | None = None):
     📖 Para más información y documentación completa:
       https://github.com/APenalba/pypex
     """
+    # Cada invocación parte de un estado global limpio (configuración, perfil, logging)
+    _reset_global_state()
+
+    if log_file and Path(log_file).is_dir():
+        raise click.ClickException(f"La ruta de log '{log_file}' es un directorio, no un archivo")
+
     # Configurar nivel de log según verbosidad
     log_level = logging.DEBUG if verbose else logging.INFO
     configure_logging(console_level=log_level, log_file=log_file)
@@ -436,12 +343,20 @@ def _config_path(ctx: click.Context, start: str | Path) -> str | None:
 
 
 def _load_analysis_config(config_path: str | None) -> dict[str, Any]:
-    """Carga y valida el archivo de configuración, si se ha especificado."""
+    """Carga y valida el archivo de configuración, si se ha especificado.
+
+    Avisa de las claves desconocidas (p. ej. ``threshold_profile`` en lugar de
+    ``thresholds_profile``) y resuelve las rutas relativas (``cache_dir``,
+    ``output_path``/``output``, ``log_file``) desde el directorio del archivo, igual
+    que ``ConfigService.load_from_file``.
+    """
     if not config_path:
         return {}
     logger.debug(f"Cargando configuración desde: {config_path}")
     file_config = load_config_file(config_path)
     validate_config_types(file_config, config_path)
+    unknown_config_keys(file_config, config_path)
+    file_config = resolve_config_paths(file_config, config_path)
     logger.debug(f"Configuración cargada: {file_config}")
     return file_config
 
@@ -465,7 +380,7 @@ def _resolve_option(ctx: click.Context, file_config: dict[str, Any], name: str, 
         keys: Claves del archivo de configuración (por defecto, ``name``).
     """
     value = ctx.params[name]
-    if ctx.get_parameter_source(name) not in (ParameterSource.DEFAULT, None):
+    if _is_explicit(ctx, name):
         return value
     return _config_value(file_config, *(keys or (name,)), fallback=value)
 
@@ -515,11 +430,28 @@ def _resolve_gates(ctx: click.Context, file_config: dict[str, Any]) -> _QualityG
     )
 
 
+def _is_explicit(ctx: click.Context, name: str) -> bool:
+    """Indica si la opción ``name`` se ha indicado en la línea de comandos."""
+    return ctx.get_parameter_source(name) not in (ParameterSource.DEFAULT, None)
+
+
+def _resolve_output(ctx: click.Context, file_config: dict[str, Any]) -> str | None:
+    """Archivo de salida: ``--output`` > ``output_path`` del archivo > ninguno.
+
+    Si se elige el formato en la línea de comandos (``-f``) sin ``-o``, el
+    ``output_path`` del archivo no se hereda: pertenece al formato del archivo (p. ej.
+    ``report.html``) y ``pypex analyze -f markdown .`` lo sobrescribiría con Markdown
+    en lugar de escribir en la salida estándar.
+    """
+    output: str | None = ctx.params["output"]
+    if output is None and not _is_explicit(ctx, "format"):
+        output = _config_value(file_config, "output_path", "output")
+    return output
+
+
 def _resolve_settings(ctx: click.Context, file_config: dict[str, Any]) -> _AnalysisSettings:
     """Combina las opciones de línea de comandos con el archivo de configuración."""
-    output = ctx.params["output"]
-    if output is None:
-        output = _config_value(file_config, "output_path", "output")
+    output = _resolve_output(ctx, file_config)
 
     return _AnalysisSettings(
         output_format=_resolve_choice(ctx, file_config, "format", "output_format", "format"),
@@ -535,20 +467,16 @@ def _resolve_settings(ctx: click.Context, file_config: dict[str, Any]) -> _Analy
     )
 
 
-def _config_cache_dir(file_config: dict[str, Any], config_path: str | None) -> Path | None:
-    """``cache_dir`` del archivo de configuración, relativo al directorio del archivo."""
+def _config_cache_dir(file_config: dict[str, Any]) -> Path | None:
+    """``cache_dir`` del archivo de configuración (ya relativo al directorio del archivo).
+
+    ``_load_analysis_config`` resuelve las rutas relativas con ``resolve_config_paths``.
+    """
     cache_dir = file_config.get("cache_dir")
-    if cache_dir is None:
-        return None
-    path = Path(cache_dir).expanduser()
-    if config_path is not None and not path.is_absolute():
-        path = Path(config_path).parent / path
-    return path
+    return None if cache_dir is None else Path(cache_dir)
 
 
-def _resolve_cache_dir(
-    ctx: click.Context, file_config: dict[str, Any], config_path: str | None
-) -> Path | None:
+def _resolve_cache_dir(ctx: click.Context, file_config: dict[str, Any]) -> Path | None:
     """Caché de análisis: ``--no-cache`` > ``--cache-dir`` > ``cache_dir`` del archivo > None.
 
     Raises:
@@ -558,7 +486,7 @@ def _resolve_cache_dir(
         return None
     cache_dir: Path | None = ctx.params["cache_dir"]
     if cache_dir is None:
-        cache_dir = _config_cache_dir(file_config, config_path)
+        cache_dir = _config_cache_dir(file_config)
     if cache_dir is not None and cache_dir.exists() and not cache_dir.is_dir():
         raise click.ClickException(
             f"El directorio de caché '{cache_dir}' existe y no es un directorio"
@@ -567,11 +495,15 @@ def _resolve_cache_dir(
 
 
 def _require_output_destination(settings: _AnalysisSettings) -> None:
-    """Falla antes de analizar si el formato necesita un archivo y no hay ``--output``."""
+    """Falla antes de analizar si falta ``--output`` o si apunta a un directorio existente."""
     if settings.output_format not in _STDOUT_FORMATS and not settings.output:
         raise click.ClickException(
             f"Formato '{settings.output_format}' requiere especificar --output/-o "
             "para el archivo de destino"
+        )
+    if settings.output and Path(settings.output).is_dir():
+        raise click.ClickException(
+            f"La ruta de salida '{settings.output}' es un directorio, no un archivo"
         )
 
 
@@ -626,6 +558,18 @@ def _configure_analysis_logging(
     if cli_logging.verbose:
         config_obj.set("verbose", True)
     log_file = cli_logging.log_file or file_config.get("log_file") or config_obj.get("log_file")
+    if log_file and Path(log_file).is_dir():
+        raise click.ClickException(f"La ruta de log '{log_file}' es un directorio, no un archivo")
+    if log_file and settings.output:
+        try:
+            same_destination = Path(log_file).resolve() == Path(settings.output).resolve()
+        except OSError:
+            same_destination = False
+        if same_destination:
+            configure_logging(log_file=None)
+            raise click.ClickException(
+                f"El archivo de log '{log_file}' no puede coincidir con el archivo de salida '{settings.output}'"
+            )
     config_obj.set("log_file", log_file)
 
     logging_section: dict[str, Any] = file_config.get("logging") or {}
@@ -868,6 +812,18 @@ def _without_nulls(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reset_global_state() -> None:
+    """Restablece la configuración, el perfil de umbrales y el logging globales.
+
+    Cada invocación de la CLI parte del mismo estado aunque se ejecuten varias en el
+    mismo proceso (p. ej. con ``CliRunner`` o desde otra herramienta): el perfil, los
+    umbrales personalizados o el archivo de log de una no se filtran a la siguiente.
+    """
+    get_config().reset()
+    reset_threshold_config()
+    reset_logging()
+
+
 def _merge_file_config(file_config: dict[str, Any]) -> None:
     """Vuelca el archivo en la configuración global, ignorando valores nulos."""
     non_null_file_config = _without_nulls(file_config)
@@ -877,20 +833,38 @@ def _merge_file_config(file_config: dict[str, Any]) -> None:
 
 def _display_path(root: Path, file_path: Path) -> str:
     """Ruta de ``file_path`` relativa a la ruta analizada (o su nombre si no cuelga de ella)."""
+    from pypex.reporters._console_style import sanitize_terminal_text
+
     base = root if root.is_dir() else root.parent
-    if file_path.is_relative_to(base):
-        return file_path.relative_to(base).as_posix()
-    return file_path.name
+    raw = (
+        file_path.relative_to(base).as_posix() if file_path.is_relative_to(base) else file_path.name
+    )
+    return sanitize_terminal_text(raw)
 
 
-def _entity_locations(results: ProjectAnalysisResult) -> dict[int, str]:
-    """``archivo:línea`` de cada entidad (y de sus métodos), indexado por identidad."""
+def _walk_qualified(
+    entities: list[EntityAnalysisResult], prefix: str = ""
+) -> Iterator[tuple[EntityAnalysisResult, str]]:
+    """Recorre entidades en preorden devolviendo ``(entidad, nombre_cualificado)``."""
+    for entity in entities:
+        qualified = f"{prefix}.{entity.name}" if prefix else entity.name
+        yield entity, qualified
+        yield from _walk_qualified(entity.children, qualified)
+
+
+def _entity_locations(results: ProjectAnalysisResult) -> dict[int, tuple[str, str]]:
+    """``(nombre_cualificado, archivo:línea)`` de cada entidad, indexado por identidad."""
+    from pypex.reporters._console_style import sanitize_terminal_text
+
     root = Path(results.root_path)
-    locations: dict[int, str] = {}
+    locations: dict[int, tuple[str, str]] = {}
     for path, file_result in results.files.items():
         display = _display_path(root, Path(path))
-        for item in file_result.iter_entities():
-            locations[id(item)] = f"{display}:{item.source_info.get('line_start', '?')}"
+        for item, qualified in _walk_qualified(file_result.entities):
+            locations[id(item)] = (
+                sanitize_terminal_text(qualified),
+                f"{display}:{item.source_info.get('line_start', '?')}",
+            )
     return locations
 
 
@@ -916,17 +890,25 @@ def _entities_at_level(results: ProjectAnalysisResult, fail_on: str) -> list[str
     """Entidades con alguna métrica en el nivel ``fail_on`` o superior.
 
     Devuelve una descripción ``nombre (métrica = valor) archivo:línea`` por entidad,
-    con la primera métrica que alcanza el nivel.
+    con la primera métrica que alcanza el nivel. Incluye tanto métricas registradas
+    como métricas opcionales presentes en ``results``.
     """
+    from pypex.core._thresholds import extra_metrics_in_results
+
     level = _FAIL_ON_THRESHOLD_LEVELS[fail_on]
     locations = _entity_locations(results)
     offenders: dict[int, str] = {}
-    for metric_name in get_registry().get_available_metrics():
+    registered_names = list(get_registry().get_available_metrics())
+    metric_names = registered_names + extra_metrics_in_results(results, set(registered_names))
+    for metric_name in metric_names:
         for entity, value in _metric_offenders(results, metric_name, level):
-            location = locations.get(id(entity), "?")
-            offenders.setdefault(
-                id(entity), f"{entity.name} ({metric_name} = {value:g}) {location}"
-            )
+            qualified_name, location = locations.get(id(entity), (entity.name, "?"))
+            if metric_name == "maintainability_index":
+                mi = round(max(0.0, 100.0 - float(value)), 2)
+                reading = f"{metric_name} = {mi:g} (riesgo {value:g})"
+            else:
+                reading = f"{metric_name} = {value:g}"
+            offenders.setdefault(id(entity), f"{qualified_name} ({reading}) {location}")
     return list(offenders.values())
 
 
@@ -969,7 +951,15 @@ def _min_score_failure(results: ProjectAnalysisResult, min_score: float) -> str 
     score = _quality_score(results)
     if math.isfinite(score) and score >= min_score:
         return None
-    shown = f"{score:.1f}" if math.isfinite(score) else "N/D"
+    if not math.isfinite(score):
+        shown = "N/D"
+    else:
+        shown = f"{score:.1f}"
+        for digits in (2, 3, 4):
+            if float(shown) >= min_score:
+                shown = f"{score:.{digits}f}"
+            else:
+                break
     return f"--min-score {min_score:g}: la puntuación de calidad ({shown}) es inferior"
 
 
@@ -1015,7 +1005,7 @@ def _prepare_analysis(ctx: click.Context, path: str) -> tuple[dict[str, Any], _A
     file_config = _load_analysis_config(config_path)
     settings = replace(
         _resolve_settings(ctx, file_config),
-        cache_dir=_resolve_cache_dir(ctx, file_config, config_path),
+        cache_dir=_resolve_cache_dir(ctx, file_config),
     )
     _require_output_destination(settings)
     return file_config, settings
@@ -1042,6 +1032,15 @@ def _analyze_path(ctx: click.Context, path: str) -> list[str]:
     results = _run_analysis(ctx, file_config, settings)
     _emit_report(results, settings)
     return _gate_failures(results, settings.gates)
+
+
+def _validate_min_score(
+    _ctx: click.Context, _param: click.Parameter, value: float | None
+) -> float | None:
+    """Rechaza valores no finitos (NaN / Inf) que ``click.FloatRange`` deja pasar."""
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter("debe ser un número finito entre 0 y 100")
+    return value
 
 
 @main.command()
@@ -1139,6 +1138,7 @@ def _analyze_path(ctx: click.Context, path: str) -> list[str]:
     "--min-score",
     default=None,
     type=click.FloatRange(min=0.0, max=100.0),
+    callback=_validate_min_score,
     help="Sale con código 1 si la puntuación de calidad del proyecto es inferior.",
     metavar="PUNTOS",
 )
@@ -1314,6 +1314,23 @@ def _truncate_description(description: str) -> str:
     return description[:180] + "..."
 
 
+def _format_threshold(value: Any) -> str:
+    """Umbral para mostrar: redondeado a 2 decimales (``2.0999999999999996`` -> ``2.1``).
+
+    Los umbrales escalados por el perfil (``x0.7``, ``x1.5``) arrastran errores de coma
+    flotante que desbordarían las columnas de la tabla.
+    """
+    if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
+        return str(round(float(value), 2))
+    return "N/A" if value is None else str(value)
+
+
+def _threshold_cells(values: dict[str, Any]) -> tuple[str, str, str]:
+    """Celdas ``low``/``medium``/``high`` de una métrica ya formateadas."""
+    low, medium, high = (_format_threshold(values.get(key)) for key in ("low", "medium", "high"))
+    return low, medium, high
+
+
 def _add_threshold_row(table: Any, idx: int, metric_name: str) -> None:
     """Añade a la tabla la fila de una métrica (o una fila de error)."""
     try:
@@ -1321,21 +1338,19 @@ def _add_threshold_row(table: Any, idx: int, metric_name: str) -> None:
         values = get_threshold_config().get_thresholds(metric_name)
         table.add_row(
             str(idx),
-            _metric_title(metric_name),
-            str(values.get("low", "N/A")),
-            str(values.get("medium", "N/A")),
-            str(values.get("high", "N/A")),
-            _truncate_description(metric.description),
+            escape_markup(_metric_title(metric_name)),
+            *_threshold_cells(values),
+            escape_markup(_truncate_description(metric.description)),
         )
     except Exception as e:
         logger.warning(f"Error obteniendo thresholds para {metric_name}: {e}")
         table.add_row(
             str(idx),
-            _metric_title(metric_name),
+            escape_markup(_metric_title(metric_name)),
             "❌",
             "❌",
             "❌",
-            f"[red]Error: {str(e)}[/red]",
+            f"[red]Error: {escape_markup(e)}[/red]",
         )
 
 
@@ -1343,7 +1358,7 @@ def _print_thresholds_header(profile: str, metric_count: int) -> None:
     presentation_service = get_presentation_service()
     header_panel = presentation_service.create_panel(
         f"🎯 [bold cyan]Configuración de Umbrales PyPex[/bold cyan]\n\n"
-        f"📋 [yellow]Perfil activo:[/yellow] [bold magenta]{profile}[/bold magenta]\n"
+        f"📋 [yellow]Perfil activo:[/yellow] [bold magenta]{escape_markup(profile)}[/bold magenta]\n"
         f"📊 [yellow]Métricas disponibles:[/yellow] [bold]{metric_count}[/bold]\n"
         f"💡 [dim]Los umbrales determinan cuándo una métrica indica código problemático[/dim]",
         title="📈 Sistema de Umbrales",
@@ -1363,7 +1378,7 @@ def _print_thresholds_footer() -> None:
         "conviene refactorizar ⚠️\n"
         "• [red]Desde el umbral alto (Muy Alta):[/red] Código problemático, refactoring urgente 🚨\n\n"
         "🔧 [bold]Cambiar perfil:[/bold] Use [code]--thresholds-profile strict|normal|permissive[/code]\n"
-        "📚 [bold]Más info:[/bold] [link]https://github.com/APenalba/pypex#perfiles-de-umbrales[/link]",
+        "📚 [bold]Más info:[/bold] [link]https://github.com/APenalba/pypex#threshold-profiles[/link]",
         title="ℹ️  Información Adicional",
         border_style="green",
     )
@@ -1376,10 +1391,10 @@ def _print_thresholds_table(table: Any, metric_names: list[str]) -> None:
 
     table.add_column("#", style="bold dim", width=3, justify="right")
     table.add_column("Métrica", style="bold cyan", width=25, no_wrap=False)
-    table.add_column("🟢 Bajo", style="bold green", justify="center", width=8)
-    table.add_column("🟡 Medio", style="bold yellow", justify="center", width=8)
-    table.add_column("🔴 Alto", style="bold red", justify="center", width=8)
-    table.add_column("📖 Descripción", style="dim", width=65, no_wrap=False)
+    table.add_column("🟢 Bajo", style="bold green", justify="center", min_width=8, no_wrap=True)
+    table.add_column("🟡 Medio", style="bold yellow", justify="center", min_width=8, no_wrap=True)
+    table.add_column("🔴 Alto", style="bold red", justify="center", min_width=8, no_wrap=True)
+    table.add_column("📖 Descripción", style="dim", min_width=30, no_wrap=False)
 
     for idx, metric_name in enumerate(metric_names, 1):
         _add_threshold_row(table, idx, metric_name)
@@ -1423,12 +1438,9 @@ def _echo_threshold_entry(idx: int, metric_name: str) -> None:
         metric = get_registry().get_metric(metric_name)
         values = get_threshold_config().get_thresholds(metric_name)
 
+        low, medium, high = _threshold_cells(values)
         click.echo(f"\n{idx:2d}. 📊 {_metric_title(metric_name)}")
-        click.echo(
-            f"     🟢 Bajo: {values.get('low', 'N/A'):<8} "
-            f"🟡 Medio: {values.get('medium', 'N/A'):<8} "
-            f"🔴 Alto: {values.get('high', 'N/A')}"
-        )
+        click.echo(f"     🟢 Bajo: {low:<8} 🟡 Medio: {medium:<8} 🔴 Alto: {high}")
         _echo_description(metric.description)
 
     except Exception as e:
@@ -1452,7 +1464,7 @@ def _echo_thresholds(metric_names: list[str]) -> None:
         "🟢 < bajo: Baja · 🟡 bajo..medio: Media · 🟠 medio..alto: Alta · 🔴 >= alto: Muy Alta"
     )
     click.echo("💡 Cambiar perfil: Use --thresholds-profile strict|normal|permissive")
-    click.echo("📚 Más información: https://github.com/APenalba/pypex")
+    click.echo("📚 Más información: https://github.com/APenalba/pypex#threshold-profiles")
 
 
 def _show_thresholds() -> None:

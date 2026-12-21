@@ -143,8 +143,12 @@ ignore_patterns:
 # ──────────────────────────────────────────────────────────────────────────────
 # Logging
 # ──────────────────────────────────────────────────────────────────────────────
+# Nivel de la consola: DEBUG, INFO, WARNING, ERROR, CRITICAL. Por defecto WARNING
+# cuando el reporte sale por la terminal (console, o markdown sin --output), de
+# modo que los logs no se mezclan con el reporte. Descomentarlo con INFO añade los
+# mensajes de progreso en stderr; --verbose fuerza DEBUG.
 logging:
-  console_level: "INFO"   # DEBUG, INFO, WARNING, ERROR, CRITICAL
+  # console_level: "WARNING"
   file_level: "INFO"      # nivel para el archivo indicado con --log-file
   format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
   date_format: "%Y-%m-%d %H:%M:%S"
@@ -152,28 +156,32 @@ logging:
 # ──────────────────────────────────────────────────────────────────────────────
 # Umbrales por métrica
 # ──────────────────────────────────────────────────────────────────────────────
-# Valores por defecto de cada métrica. Un valor `v` se clasifica como:
+# Las entradas están comentadas a propósito: son los valores por defecto de cada
+# métrica (perfil normal). Sin esta sección, `--thresholds-profile` escala esos
+# valores (strict x0.7, permissive x1.5). Descomentar una métrica FIJA su umbral
+# personalizado: deja de escalarse con el perfil y `--thresholds-profile` ya no le
+# afecta. Descomenta solo las métricas que quieras fijar.
+#
+# Un valor `v` se clasifica como:
 #   v < low: Baja | v < medium: Media | v < high: Alta | v >= high: Muy alta
-# Requisito: low <= medium <= high. Elimina una métrica de esta sección para
-# que use su umbral por defecto (sujeto al multiplicador del perfil). Con
-# umbrales personalizados, `--thresholds-profile` no los modifica.
-# `pypex thresholds` muestra los valores vigentes.
-thresholds:
-  cyclomatic_complexity:         {low: 10,  medium: 20,   high: 50}
-  cognitive_complexity:          {low: 15,  medium: 25,   high: 50}
-  nesting_depth:                 {low: 3,   medium: 6,    high: 9}
-  essential_complexity:          {low: 2,   medium: 4,    high: 7}
-  logical_complexity:            {low: 2,   medium: 5,    high: 10}
-  comprehension_complexity:      {low: 2,   medium: 5,    high: 8}
-  nested_comprehension_depth:    {low: 2,   medium: 3,    high: 4}
-  exception_handling_complexity: {low: 3,   medium: 6,    high: 9}
-  generator_complexity:          {low: 3,   medium: 6,    high: 10}
-  design_complexity:             {low: 5,   medium: 10,   high: 20}
-  inheritance_depth:             {low: 2,   medium: 4,    high: 6}
-  lines_of_code:                 {low: 30,  medium: 75,   high: 150}
-  parameter_count:               {low: 3,   medium: 5,    high: 7}
-  abc_metric:                    {low: 15,  medium: 30,   high: 60}
-  fan_in_out:                    {low: 5,   medium: 10,   high: 20}
-  advanced_coupling:             {low: 5,   medium: 10,   high: 20}
-  lcom4:                         {low: 2,   medium: 3,    high: 4}
-  halstead:                      {low: 500, medium: 2000, high: 8000}
+# Requisito: low <= medium <= high (números finitos). `pypex thresholds` muestra
+# los valores vigentes.
+# thresholds:
+#   cyclomatic_complexity:         {low: 10,  medium: 20,   high: 50}
+#   cognitive_complexity:          {low: 15,  medium: 25,   high: 50}
+#   nesting_depth:                 {low: 3,   medium: 6,    high: 9}
+#   essential_complexity:          {low: 2,   medium: 4,    high: 7}
+#   logical_complexity:            {low: 2,   medium: 5,    high: 10}
+#   comprehension_complexity:      {low: 2,   medium: 5,    high: 8}
+#   nested_comprehension_depth:    {low: 2,   medium: 3,    high: 4}
+#   exception_handling_complexity: {low: 3,   medium: 6,    high: 9}
+#   generator_complexity:          {low: 3,   medium: 6,    high: 10}
+#   design_complexity:             {low: 5,   medium: 10,   high: 20}
+#   inheritance_depth:             {low: 2,   medium: 4,    high: 6}
+#   lines_of_code:                 {low: 30,  medium: 75,   high: 150}
+#   parameter_count:               {low: 3,   medium: 5,    high: 7}
+#   abc_metric:                    {low: 15,  medium: 30,   high: 60}
+#   fan_in_out:                    {low: 5,   medium: 10,   high: 20}
+#   advanced_coupling:             {low: 5,   medium: 10,   high: 20}
+#   lcom4:                         {low: 2,   medium: 3,    high: 4}
+#   halstead:                      {low: 500, medium: 2000, high: 8000}

@@ -19,16 +19,6 @@ from pypex.metrics.thresholds import get_threshold_config
 from pypex.services.config_service import get_config
 
 
-@pytest.fixture(autouse=True)
-def reset_global_state():
-    """Cada ejecución CLI empieza con configuración y perfil deterministas."""
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-
-
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     """Paquete real con métricas de flujo, diseño, cohesión y acoplamiento."""
@@ -402,18 +392,18 @@ def test_json_quality_reports_follow_profile(
 
 
 @pytest.mark.parametrize(
-    ("profile", "score_note"),
+    ("profile", "multiplier"),
     [
-        ("strict", "Cada entidad pesa 1"),
-        ("normal", "sin ninguna métrica"),
-        ("permissive", "sin ninguna métrica"),
+        ("strict", "×0.7"),
+        ("normal", "×1"),
+        ("permissive", "×1.5"),
     ],
 )
 def test_html_score_follows_profile(
     project: Path,
     tmp_path: Path,
     profile: str,
-    score_note: str,
+    multiplier: str,
 ) -> None:
     report_path = tmp_path / f"{profile}.html"
     result = invoke(
@@ -428,7 +418,8 @@ def test_html_score_follows_profile(
     assert result.exit_code == 0, result.output
     html = report_path.read_text(encoding="utf-8")
     assert f'title="Perfil de umbrales">{profile}</span>' in html
-    assert score_note in html
+    assert "pesa 1 si alguna métrica alcanza el umbral" in html
+    assert f"umbrales por defecto {multiplier}" in html
 
 
 def test_console_profiles_and_strict_quiet_uses_advanced_score(project: Path) -> None:
@@ -593,8 +584,8 @@ def test_project_where_every_file_has_syntax_errors_is_not_perfect(tmp_path: Pat
 
     assert result.exit_code == 0, result.output
     quality = json.loads(report_path.read_text(encoding="utf-8"))["quality_reports"]
-    assert quality["basic_quality"]["overall_quality_score"] == 80.0
-    assert quality["advanced_quality"]["overall_score"] == 80.0
+    assert quality["basic_quality"]["overall_quality_score"] == 0.0
+    assert quality["advanced_quality"]["overall_score"] == 0.0
 
 
 def test_thresholds_command_honours_config_file_and_profile(
