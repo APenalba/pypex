@@ -63,7 +63,7 @@ Casos de uso:
 - **Cuatro niveles de análisis**: función/método, clase, módulo y proyecto. No todas las métricas se calculan en todos los niveles; la tabla de [métricas](#métricas-disponibles) lo indica.
 - **Seis formatos de salida**: consola (con colores ANSI y cuatro niveles de verbosidad), JSON, SARIF 2.1.0 (*code scanning* de GitHub), JUnit XML (Jenkins, GitLab CI, Azure DevOps), Markdown de GitHub (comentarios de PR y `$GITHUB_STEP_SUMMARY`) e informe HTML autocontenido con gráficos SVG en línea y exportación a CSV.
 - **Puertas de calidad para CI**: `--fail-on`, `--min-score` y `--strict-parse` terminan con código 1 después de escribir el reporte.
-- **Análisis repetidos rápidos**: una caché incremental por hash de contenido (`--cache-dir`) solo vuelve a analizar los archivos que cambian (~25× más rápido en caliente sobre el propio PyPex), y análisis en paralelo con `--jobs`.
+- **Análisis repetidos rápidos**: una caché incremental por hash de contenido (`--cache-dir`) solo vuelve a analizar los archivos que cambian (~15× más rápido en caliente sobre el propio PyPex), y análisis en paralelo con `--jobs`.
 - **Umbrales configurables** por métrica (`low`/`medium`/`high`) y tres perfiles (`strict`, `normal`, `permissive`).
 - **Configuración por archivo** YAML, JSON o `pyproject.toml` (`[tool.pypex]`), que se descubre automáticamente desde la ruta analizada, y por opciones de línea de comandos (estas últimas tienen precedencia).
 - **Filtros**: patrones glob de exclusión, selección y exclusión de métricas, y límite de tamaño de archivo.
@@ -140,8 +140,7 @@ pypex analyze --ignore "**/tests/**" --ignore "**/migrations/**" ./src
 pypex thresholds
 ```
 
-Salida de `pypex analyze pypex` sobre este repositorio (extracto; ninguna entidad alcanza el nivel `high`,
-así que `--fail-on high` se cumple y el reporte JUnit no tiene fallos):
+Salida de `pypex analyze pypex --no-config` sobre este repositorio (extracto representativo; el tiempo varía):
 
 ```text
 ════════════════════════════════════════════════════════════════════════════════
@@ -149,22 +148,23 @@ así que `--fail-on high` se cumple y el reporte JUnit no tiene fallos):
 ════════════════════════════════════════════════════════════════════════════════
 
 📊 Resumen:
-   Archivos analizados: 82 | Correctos: 82 | Fallidos: 0 | Tasa de éxito: 100.0%
-   Total LOC: 23,411 | Tiempo de análisis: 4.49s
+   Archivos analizados: 86 | Correctos: 86 | Fallidos: 0 | Tasa de éxito: 100.0%
+   Total LOC: 29,028 | Tiempo de análisis: 6.12s
 
-💎 Puntuación de calidad: 100.0/100 (Excelente)
+💎 Puntuación de calidad: 96.8/100 (Excelente)
 ...
 📁 Resumen de archivos:
-   ✅ Archivos sin problemas (82):
+   ⚠️ Archivos con problemas (38):
+   ✅ Archivos sin problemas (48):
 ...
-✅ ¡Excelente! No hay recomendaciones.
+   🔄 Prioridad Alta: Refactorizar 2 función(es) con alta complejidad ciclomática.
 ...
 ```
 
 Con `--verbosity quiet`:
 
 ```text
-✅ pypex: 82/82 archivos, 23411 LOC, Calidad: 100.0/100
+✅ pypex: 86/86 archivos, 29028 LOC, Calidad: 96.8/100
 ```
 
 ---
@@ -180,7 +180,7 @@ PyPex implementa **18 métricas** en cinco categorías. En las tablas, «estadí
 | Complejidad Ciclomática (`cyclomatic_complexity`) | 1 + puntos de decisión (McCabe) | Función (estadísticas en clase) |
 | Complejidad Cognitiva (`cognitive_complexity`) | Estructuras de control penalizadas por su anidamiento | Función (estadísticas en clase) |
 | Profundidad de Anidamiento (`nesting_depth`) | Máximo de bloques anidados | Función (estadísticas en clase) |
-| Complejidad Esencial (`essential_complexity`) | 1 + salidas no estructuradas (`break`, `continue`, `raise`, `yield`, `return` anticipado) | Función (estadísticas en clase) |
+| Complejidad Esencial (`essential_complexity`) | Complejidad esencial de McCabe `ev(G)` calculada desde un grafo de flujo de control | Función (estadísticas en clase) |
 | Complejidad Lógica (`logical_complexity`) | 1 + operadores `and`/`or` | Función (estadísticas en clase) |
 
 ### Específicas de Python
@@ -205,7 +205,7 @@ PyPex implementa **18 métricas** en cinco categorías. En las tablas, «estadí
 | Métrica (`nombre`) | Qué mide | Niveles |
 |--------------------|----------|---------|
 | Fan-In/Fan-Out (`fan_in_out`) | Fan-out: nº de destinos de llamada distintos. Fan-in: nº de funciones/métodos que llaman a cada entidad (grafo de llamadas del módulo o proyecto) | Función (fan-out), clase, módulo, proyecto (con fan-in) |
-| LCOM4 (`lcom4`) | Componentes conexos del grafo de métodos concretos (sin `@staticmethod` ni métodos abstractos) | Clase |
+| LCOM4 (`lcom4`) | Componentes conexos del grafo de métodos concretos (sin constructores, ciclo de vida, `@staticmethod` ni métodos abstractos) | Clase |
 | Acoplamiento Avanzado (`advanced_coupling`) | CBO, RFC, MPC (clase, sin contar llamadas a la propia clase); Ce, Ca, inestabilidad, abstracción, distancia a la secuencia principal (módulo y proyecto) | Clase, módulo, proyecto |
 
 ### Diseño
@@ -218,6 +218,12 @@ PyPex implementa **18 métricas** en cinco categorías. En las tablas, «estadí
 
 El cálculo exacto de cada una se detalla en [Metodología de las métricas](#metodología-de-las-métricas).
 
+`MaintainabilityIndexMetric` (`maintainability_index`) es una métrica **opt-in**, no incluida entre las 18
+por defecto. Se puede usar con `Analyzer(ASTParser(), FileProcessor(), specific_metrics=[MaintainabilityIndexMetric()])`
+o registrar con `get_registry().register_metric(MaintainabilityIndexMetric())`. Informa el índice SEI / Visual
+Studio normalizado a 0–100 (más alto es mejor) y `maintainability_risk = 100 - MI`; sus umbrales de riesgo son
+50/62/80 y se limitan a 100.
+
 ## Metodología de las métricas
 
 PyPex calcula las métricas sobre el AST de [astroid](https://github.com/pylint-dev/astroid). Esta sección
@@ -229,7 +235,7 @@ describe exactamente qué cuenta cada métrica y en qué se diferencia de otras 
 - **Funciones**: funciones y funciones asíncronas, incluidas las lambdas asignadas a una variable.
 - **Métodos**: funciones definidas dentro de clases.
 - **Clases**: clases detectadas en el código.
-- **Funciones anidadas** (closures y funciones internas) **no** son entidades propias.
+- **Funciones anidadas** (closures y funciones internas) y clases internas se reportan recursivamente como entidades hijas.
 
 Las métricas de complejidad (incluida Halstead) recorren el cuerpo de la función sin entrar en sus
 funciones ni clases anidadas, que por tanto no suman a la función que las contiene; las lambdas en
@@ -244,8 +250,9 @@ funciones y clases) no se mide con métricas de función.
 - **Módulo**: solo líneas de código, Halstead, Fan-Out (media) y acoplamiento avanzado (Ce, inestabilidad,
   abstracción, distancia).
 - **Proyecto**: agregados de líneas de código, Halstead, Fan-Out y acoplamiento avanzado (incluido Ca).
-- La complejidad ciclomática, la cognitiva y el resto de métricas de función **no** se agregan a nivel de
-  módulo ni de proyecto.
+- La complejidad ciclomática, la cognitiva y el resto de métricas de función **no** se calculan como
+  métricas de módulo ni de proyecto (el resumen general de consola y `metrics_aggregation` en JSON muestran
+  sumas orientativas sobre funciones y métodos).
 
 ### Complejidad ciclomática (`cyclomatic_complexity`)
 
@@ -262,23 +269,17 @@ funciones y clases) no se mide con métricas de función.
 | cada guarda `case … if …` | +1 |
 | expresión booleana con *n* operandos (`a and b and c`) | +(n − 1) |
 
-No suman: `else` (de `if`, bucles o `try`), `finally`, `with`, `assert`, los `for` de las comprensiones
-ni los `case` irrefutables sin guarda (`case _`, `case nombre`).
+No suman: `else` (de `if`, bucles o `try`), `finally`, `with`, `assert` ni los `case` irrefutables
+sin guarda (`case _`, `case nombre`). Suman los `for` de comprensiones y cada alternativa `MatchOr` (`|`).
 
-**Decisiones que difieren de radon:**
-
-1. **Cláusulas `for` de las comprensiones.** PyPex suma sus `if` pero no sus `for`; radon suma ambos.
-   La iteración de las comprensiones se mide aparte con `comprehension_complexity`,
-   `nested_comprehension_depth` y `nesting_depth`.
-2. **`else` de bucles y de `try`, y `assert`** no suman en PyPex; en radon sí.
-3. **Funciones anidadas.** Ninguna de las dos herramientas las suma a la función contenedora, pero radon
-   las reporta por separado como closures y PyPex no.
+**Diferencias respecto a radon:** `else` de bucles y `try`, `assert`, `TryStar`, lambdas de módulo y alternativas
+`MatchOr` se tratan distinto. Las comprensiones y closures anidadas coinciden en CC con radon.
 
 Ejemplo (verificado con PyPex y radon 6.0.1):
 
 | Función | PyPex | radon |
 |---|---:|---:|
-| `return [x for x in xs if x > 0]` | 2 | 3 |
+| `return [x for x in xs if x > 0]` | 3 | 3 |
 | función con un closure que contiene un `if` | 1 | 1 (closure aparte con 2) |
 | `if / elif / else` | 3 | 3 |
 | `return 1 if x else 0` | 2 | 2 |
@@ -308,7 +309,9 @@ función con nivel de anidamiento 0:
   `match`, la expresión condicional completa y las lambdas en línea quedan un nivel más adentro. El
   cuerpo de `try` y el de `finally` no anidan, y las condiciones de `if`, `elif` y bucles se evalúan al
   nivel de la propia estructura.
-- No suman: `try`, `finally`, `with`, comprensiones, `break`/`continue` ni la recursión indirecta.
+- Las comprensiones puntúan como su estructura equivalente de `for`/`if` anidados; se recorren los valores
+predeterminados de lambdas y se reconoce recursión condicional en el cuerpo de una clase. No suman `try`,
+`finally`, `with`, `break`/`continue` ni la recursión indirecta.
 
 ### Profundidad de anidamiento (`nesting_depth`)
 
@@ -320,46 +323,47 @@ profundidad 2. Un `try/except` tiene profundidad 1.
 
 ### Complejidad esencial (`essential_complexity`)
 
-No es la complejidad esencial de McCabe (reducibilidad del grafo), sino una aproximación:
-`1 + nº de break + continue + raise + yield/yield from + return anticipados`. Un `return` no cuenta si
-está en posición final: es la última sentencia del cuerpo o la última de una rama de la última sentencia
-(`if`/`else`, `match`, `with` o `try`), aplicado de forma recursiva. Un `return` dentro de un bucle
-nunca está en posición final.
+Usa el grafo de flujo de control de McCabe y la reducción estructurada de subgrafos primos:
+`ev(G) = E' - N' + 2`, con `1 ≤ ev(G) ≤ v(G)`. El CFG representa correctamente la ruta Python de `try/finally`.
 
 ### Métricas específicas de Python
 
 - `logical_complexity`: `1 + Σ(n − 1)` sobre todas las expresiones `and`/`or`.
 - `comprehension_complexity`: por cada comprensión (`list`, `set`, `dict`) o expresión generadora, nº de
   cláusulas `if` más las cláusulas `for` adicionales a la primera (`[x for r in m for x in r]` suma 1).
-- `nested_comprehension_depth`: máxima profundidad de iteración en comprensiones; cada cláusula `for` es
-  un nivel, también dentro de comprensiones anidadas (1 = un único `for`).
+- `nested_comprehension_depth`: máxima profundidad de comprensiones o expresiones generadoras anidadas
+  (1 = una sola comprensión; varias cláusulas `for` dentro de la misma comprensión comparten nivel, mientras
+  que `[[y for y in x] for x in matrix]` tiene profundidad 2).
 - `exception_handling_complexity`: nº de bloques `try` (incluidos los de `except*`) + nº de cláusulas
   `except` / `except*`.
 - `generator_complexity`: nº de expresiones `yield` y `yield from` (las expresiones generadoras no cuentan).
 
 ### Tamaño
 
-- `lines_of_code`: SLOC = líneas que no están en blanco, no son solo un comentario y no forman parte del
-  docstring. En clases, módulos y proyecto el resultado incluye además líneas de documentación, comentarios,
+- `lines_of_code`: SLOC calculado con el módulo `tokenize`: líneas que no están en blanco, no son solo un
+  comentario y no forman parte del docstring. Maneja cadenas multilínea con `#` o líneas vacías, archivos de
+  solo comentarios y comentarios finales; excluye los docstrings de métodos hijos del SLOC del padre. En clases, módulos y proyecto el resultado incluye además líneas de documentación, comentarios,
   ratios de documentación y comentarios, y nº de imports. El SLOC de una clase ya incluye el de sus métodos
   (`class_sloc` es la parte propia de la clase), de modo que no se cuenta dos veces al agregar.
 - `parameter_count`: parámetros de la firma (posicionales, solo-posicionales, solo-keyword, `*args`,
-  `**kwargs`). En métodos no se cuenta el primer parámetro `self` o `cls`; en funciones libres y
-  `@staticmethod` se cuentan todos. En una clase se informa la media por método con el mismo criterio.
+  `**kwargs`). En métodos distintos de `@staticmethod` se excluye el primer parámetro posicional implícito (sea `self`, `cls`,
+  `mcs` u otro nombre); en funciones libres y `@staticmethod` se cuentan todos. Los stubs `@overload` se excluyen
+  de la media por clase.
   No se calcula para módulos ni para el proyecto (el resultado es `None` y no aparece en el informe). Un
   `self`/`cls` solo-keyword (`def m(*, self=1)`) nunca se trata como receptor.
 - `abc_metric`: métrica ABC de Jerry Fitzpatrick (1997), una medida de tamaño menos sensible al formato que
   el SLOC. **A**signaciones: cada destino de `=` (`a = b = 0` suma 2), las asignaciones aumentadas (`+=`…),
-  las anotadas con valor (`x: int = 0`; `x: int` sin valor no suma) y el operador morsa `:=`.
+  las anotadas con valor (`x: int = 0`; `x: int` sin valor no suma), el operador morsa `:=` y las asignaciones
+  implícitas en `for`, `with as`, `except as`, capturas de `case` y comprensiones.
   **B** (ramas): cada llamada a función o método e instanciación de clase. **C**ondiciones: cada operador de
-  comparación (`a < b < c` suma 2), `if`/`elif`, expresión condicional, `for`/`async for`/`while`, `try` y
-  cada `except`/`except*`, `match`, cada `case` y su guarda, cada operando `and`/`or` adicional y cada filtro
-  `if` de una comprensión. Una función informa `assignments`, `branches`, `conditions` y `magnitude`
+  comparación (`a < b < c` suma 2), cada rama `else`/`elif`, cada condición booleana sin comparación en
+  `if`/ternaria/`while`/filtros de comprensión y cada operando sin comparación de `and`/`or` (sin duplicar
+  `if x > 0`), `for`/`async for`/`while`, `try` y cada `except`/`except*`, y cada `case` refutable y su guarda
+  (`match` en sí y `case _` irrefutable sin guarda suman 0). Una función informa `assignments`, `branches`, `conditions` y `magnitude`
   (`√(A² + B² + C²)`, redondeada a 2 decimales), y su nivel se juzga por la magnitud. Una clase informa la
   magnitud media (`average`), máxima (`max`) y total (`total`) de sus métodos, `method_count` y
   `high_abc_methods` (métodos que alcanzan `medium`), resumida por `max`; como en las demás métricas por
-  método, las alertas se señalan en los métodos, no en la clase. Las funciones y clases anidadas no suman;
-  las lambdas en línea sí. No se calcula para módulos ni para el proyecto. Umbrales
+  método, las alertas se señalan en los métodos, no en la clase. Las funciones y clases anidadas no suman; las lambdas en línea sí. No se calcula para módulos ni para el proyecto. Umbrales
   (`15 / 30 / 60`):
 
   | Magnitud | Nivel | Lectura |
@@ -372,39 +376,44 @@ nunca está en posición final.
 ### Acoplamiento, cohesión y diseño
 
 - **Llamadas de una función**: destinos distintos que astroid consigue inferir (por ejemplo `builtins.len`).
-  Si la inferencia falla con error se usa el texto de la llamada; las llamadas no inferibles se descartan.
+  Si la inferencia falla o devuelve `Uninferable`, se usa el texto de la llamada, incluso para colaboradores
+infiltrados como `self.repo.save()`.
   No incluye las llamadas hechas en decoradores ni en funciones anidadas.
 - `fan_in_out`: en función es el fan-out, el nº de llamadas distintas. El fan-in se calcula con un grafo
   de llamadas del módulo (`calculate_module`, solo llamadas internas) o del proyecto (`calculate_project`)
   y se informa como `avg_fan_in`, `max_fan_in` y `total_fan_in` (junto a `avg_fan_out` y `max_fan_out`).
   Cada llamada se resuelve, por este orden, por qname exacto de astroid, `self.<m>`/`cls.<m>` en la misma
   clase, nombre calificado (`Clase.método`, `módulo.función`) y nombre simple de función. Las llamadas
-  ambiguas o externas y las autollamadas no crean aristas. En clase, módulo y proyecto añade además la
-  media de llamadas y el acoplamiento por herencia e imports.
+  ambiguas o externas y las autollamadas no crean aristas. Los nombres simples solo se resuelven contra símbolos
+  locales o importados; `avg_coupling` y `max_coupling` combinan fan-in y fan-out.
 - `design_complexity`: complejidad de diseño iv(G) de McCabe, 1 + nº de puntos de decisión que contienen
-  o gobiernan una llamada. Cuentan `if`/`elif`, `x if c else y`, `for`, `while`, cada `except` (si el
-  `try` o el `except` llaman a algo), cada `case` (y su guarda), los `if` de una comprensión y los
-  operandos `and`/`or`, siempre que contengan una llamada. No entra en funciones ni clases anidadas.
+  o gobiernan una llamada. Las llamadas incondicionales en `for.iter` / `if.test` no cuentan salvo que la
+  decisión gobierne llamadas posteriores; sí cuentan guardas con salida temprana (`return`, `raise`, `break`,
+  `continue`) y casos `match` que gobiernan llamadas posteriores. No entra en funciones ni clases anidadas.
   Una función sin decisiones que gobiernen llamadas vale 1 aunque llame a muchas funciones, y siempre
   se cumple 1 ≤ iv(G) ≤ v(G). Los umbrales (5/10/20) siguen la escala de McCabe para v(G), con 10 como
   límite por función: orquestar unas pocas llamadas (iv(G) de 5 a 9) es normal, y con el antiguo
   `medium` de 5 se marcaba en torno al 23 % de las funciones del propio PyPex (con 10, el 6 %).
 - `lcom4`: grafo cuyos nodos son los métodos de la clase, sin contar los `@staticmethod`. Hay arista si dos
   métodos acceden al mismo atributo a través de su primer parámetro (`self.x`, también al escribirlo o
-  borrarlo; no se mira dentro de funciones o clases anidadas) o si uno llama al otro con `self.m()`,
-  `cls.m()` o `Clase.m()`. Las llamadas `self.m()` no cuentan como acceso a atributo, y llamadas como
+  borrarlo) o si uno llama al otro con `self.m()`, `cls.m()` o `Clase.m()`. Los constructores y métodos de
+  el ciclo de vida (`__init__`, `__new__`, `__del__`) se excluyen junto a `@staticmethod`; las closures cuentan y
+  los parámetros que sombrean al receptor no. Se reconoce `NombreClase.ATRIBUTO`. Las llamadas `self.m()` no
+  cuentan como acceso a atributo, y llamadas como
   `dict.get` u `obj.get` no se confunden con un método propio `get`. El valor es el nº de componentes
   conexos (1 = clase cohesionada). Los métodos abstractos (`@abstractmethod` y, en clases abstractas o
   `Protocol`, los que solo tienen `...`, `pass`, docstring o `raise NotImplementedError`) siguen en el
   grafo para unir a los métodos que los llaman, pero solo cuentan los componentes con algún método
   concreto: una interfaz sin métodos concretos vale 0, como una clase sin métodos.
-- `advanced_coupling`: en clase, CBO = clases base (sin `object`) + clases externas usadas; RFC = métodos
-  propios + métodos externos llamados; MPC = nº de llamadas externas. Las llamadas a la propia clase
-  (`self.m()`, `cls.m()`, `Clase.m()`) no cuentan en ninguna, y CBO ignora además los builtins, los
-  receptores que son variables locales y las clases base ya contadas. En módulo, Ce = nº de dependencias
+- `advanced_coupling`: en clase, CBO = clases base (sin `object`) + clases externas usadas; RFC = métodos propios + métodos externos llamados, incluso sin inferir; MPC = nº de llamadas externas. CBO
+  distingue clases de funciones de módulo mediante inferencia AST. Las llamadas a la propia clase
+  (`self.m()`, `cls.m()`, `Clase.m()`) no cuentan en ninguna; los builtins y clases de la biblioteca estándar se
+  ignoran en CBO/MPC/RFC (las funciones de módulo de la biblioteca estándar sí cuentan en RFC), y CBO ignora
+  además los receptores que son variables locales y las clases base o ancestros del MRO ya contados (incluidas
+  llamadas con `super()`). En módulo, Ce = nº de dependencias
   distintas, inestabilidad I = Ce/(Ca+Ce), abstracción A = clases abstractas/clases y distancia
-  D = |A + I − 1|. Ca solo se calcula a nivel de proyecto, contando cuántos módulos importan a cada uno
-  (una vez por módulo importador). La distancia D (0–1) se interpreta con sus propios umbrales
+  D = |A + I − 1|. En análisis de proyecto, Ca se calcula entre todos los módulos y se sincroniza en las
+  métricas de cada archivo (en análisis de un archivo suelto Ca es 0). Los módulos aislados (`Ca = 0`, `Ce = 0`) tienen `D = 0.0`. La distancia D (0–1) se interpreta con sus propios umbrales
   (0,2 / 0,4 / 0,7), no con los de CBO.
 - `inheritance_depth`: DIT de Chidamber y Kemerer. Una clase sin bases (o solo con `object`) vale 0 y cada
   nivel de herencia suma 1; con herencia múltiple cuenta la rama más profunda, no el tamaño del MRO. Las
@@ -418,19 +427,17 @@ nunca está en posición final.
 Aproximación sobre el AST en la que cada nodo cuenta solo sus propios símbolos, así que nada se cuenta dos
 veces. Operadores: aritméticos, unarios, booleanos (`and`/`or` cuentan *n − 1* veces) y cada operador de
 una comparación encadenada; asignaciones (`=`, `+=`…, `:`, `:=`); llamada `()`, subíndice `[]` y acceso a
-atributo `.`; y las palabras clave de control (`if`, `elif`, `else`, `for`, `while`, `try`, `except`,
-`finally`, `with`, `match`, `case`, `return`, `yield`, `raise`, `break`, `continue`, `assert`, `await`,
-`del`, también los `for`/`if` de las comprensiones). Operandos: nombres leídos o asignados, nombres de
+atributo `.`; y las palabras clave de control (`if`, `elif`, `else`, `for`, `async for`, `while`, `try`, `except`,
+`finally`, `with`, `match`, `case`, `return`, `yield`, `raise`, `break`, `continue`, `assert`, `await`, `del`, `pass`, `import` local, `lambda`, alias `type`, slices, `global`/`nonlocal`, estrella `*`,
+argumentos keyword, asignaciones encadenadas `=`, y `for`/`if` de comprensiones). Operandos: nombres leídos o asignados, nombres de
 atributo y constantes (distinguidas por tipo: `1`, `1.0`, `"1"` y `True` son operandos distintos). Con
 η1/η2 (únicos) y N1/N2 (totales): vocabulario η = η1 + η2, longitud N = N1 + N2, volumen V = N·log2 η,
 dificultad D = (η1/2)·(N2/η2), esfuerzo E = D·V, tiempo T = E/18 s y bugs B = V/3000. Los valores no son
 comparables con los de otras herramientas, porque cada una clasifica operadores y operandos de forma
 distinta.
 
-### Limitaciones conocidas
-
-- Las funciones anidadas no se reportan como entidades ni suman a la función contenedora, así que su
-  complejidad no aparece en ningún resultado.
+Las funciones y clases internas se reportan recursivamente como entidades hijas; sus cuerpos no aumentan
+las métricas de la entidad contenedora.
 
 ---
 
@@ -482,8 +489,8 @@ archivos domina el coste de arrancar los procesos.
 cada archivo se guardan en JSON con una clave que combina el hash de su contenido y el de los archivos del proyecto
 que importa, además de la versión de PyPex, las métricas activas y los umbrales. En el siguiente análisis solo se
 reanalizan los archivos que cambiaron (y los que dependen de ellos); si no cambió ninguno, también se reutilizan las
-métricas de proyecto. Los reportes son idénticos a los de un análisis sin caché. Sobre el propio PyPex (84
-archivos), un análisis en caliente es unas 25 veces más rápido que uno en frío. La precedencia es `--no-cache` >
+métricas de proyecto. Los reportes son idénticos a los de un análisis sin caché. Sobre el propio PyPex (86
+archivos), un análisis en caliente suele ser entre 10 y 15 veces más rápido que uno en frío. La precedencia es `--no-cache` >
 `--cache-dir` > `cache_dir` > sin caché; un `cache_dir` relativo se resuelve desde el directorio del archivo de
 configuración (`--cache-dir`, desde el directorio de trabajo). Añade el directorio (p. ej. `.pypex_cache/`) al
 `.gitignore`.
@@ -649,7 +656,7 @@ Con la opción `--metrics`/`--exclude-metrics` en la CLI se sustituye lo definid
 Salida en texto con colores ANSI e iconos, y cuatro niveles de verbosidad (ver [`pypex analyze`](#pypex-analyze)). No usa tablas de Rich; las tablas y paneles de Rich solo aparecen en `pypex thresholds`. Con `--verbosity quiet`:
 
 ```text
-✅ pypex: 82/82 archivos, 23411 LOC, Calidad: 100.0/100
+✅ pypex: 86/86 archivos, 29028 LOC, Calidad: 96.8/100
 ```
 
 ### HTML (`html`)
@@ -663,8 +670,7 @@ Genera un único archivo `.html` autocontenido (requiere `--output` o `output_pa
 - **Barra superior** con el proyecto, el selector entre *Análisis* y *Metodología*, el perfil de umbrales activo, la puntuación y el cambio de tema (claro por defecto; el oscuro se recuerda en el navegador).
 - **Barra lateral** con la navegación de la vista activa y el árbol de paquetes y módulos con búsqueda (`/` la enfoca). Por debajo de 960 px se convierte en un cajón que se abre con el botón de menú y se cierra con `Esc`.
 - **Resumen**: gráficos SVG en línea (indicador de la puntuación, entidades por nivel y principales puntos críticos según su gravedad respecto al umbral `high`; accesibles y adaptados al tema), archivos analizados y fallidos, líneas de código, entidades, entidades con problemas, errores críticos y métricas del proyecto, con una explicación desplegable de cómo se calcula la puntuación según el perfil (ver [Perfiles](#perfiles-de-umbrales)).
-  La puntuación básica es el porcentaje de funciones, métodos y clases sin ninguna métrica en nivel alto (valor ≥ umbral `medium` del perfil, con la escala propia de clases y módulos en `lines_of_code`); una entidad con varias métricas altas cuenta una vez. Cada error crítico resta 10 puntos (máximo 50).
-  La puntuación avanzada (score crítico) tiene la misma base, pero pondera cada entidad por su peor nivel: 1 si alguna métrica llega al umbral `high` y 0.5 si solo llega al `medium`. Con los mismos umbrales nunca es menor que la básica y coincide con ella cuando todos los problemas son muy altos.
+  La puntuación usa una fórmula monótona común a todos los perfiles (`strict ≤ normal ≤ permissive`); si todos los archivos fallan al analizarse, es 0.0.
   Las funciones y métodos se evalúan con todas las métricas; las clases, solo con las de clase (`lcom4`, `advanced_coupling`, `inheritance_depth` y `lines_of_code`), porque el resto solo resumen sus métodos y señalarían dos veces el mismo problema.
 - **Puntos críticos**: las entidades con peores valores, que enlazan con su archivo, y las alertas por métrica.
 - **Archivos**: tabla filtrable por estado (todos, con problemas, sin problemas, fallidos) y por ruta, y ordenable por nombre, SLOC, entidades, complejidad máxima y alertas. Cada archivo se despliega con el detalle de sus clases, métodos y funciones; los valores en nivel alto o muy alto se marcan en la propia celda. Los botones *Expandir todo / Contraer todo* actúan sobre el árbol de paquetes y el detalle de archivos, y *Exportar CSV* descarga las filas visibles (filtradas y ordenadas).
@@ -686,10 +692,11 @@ Datos estructurados para procesarlos con otras herramientas (requiere `--output`
   "pypex_report": "...",
   "project": "...",
   "quality_reports": "...",
+  "metric_labels": "...",
   "metrics_aggregation": "...",
   "performance_analysis": "...",
   "files": {
-    "pypex/metrics/thresholds.py": {
+    "/ruta/absoluta/a/pypex/metrics/thresholds.py": {
       "file_info": "...",
       "module_metrics": "...",
       "entities": [
@@ -700,43 +707,50 @@ Datos estructurados para procesarlos con otras herramientas (requiere `--output`
             "entity_name": "get_threshold_config",
             "entity_type": "function",
             "metrics": {
-              "cognitive_complexity": 1.0,
-              "nested_comprehension_depth": 0.0,
-              "logical_complexity": 1.0,
-              "design_complexity": 2.0,
               "cyclomatic_complexity": 2.0,
+              "cognitive_complexity": 1.0,
+              "nesting_depth": 1.0,
+              "essential_complexity": 1.0,
+              "logical_complexity": 1.0,
+              "comprehension_complexity": 0.0,
+              "nested_comprehension_depth": 0.0,
               "exception_handling_complexity": 0.0,
-              "lines_of_code": 5.0,
-              "parameter_count": 0.0,
               "generator_complexity": 0.0,
               "halstead": {
-                "eta1": 5.0,
+                "eta1": 6.0,
                 "eta2": 3.0,
-                "N1": 5.0,
-                "N2": 5.0,
-                "vocabulary": 8,
-                "length": 10,
-                "volume": 30.0,
-                "difficulty": 4.166666666666667,
-                "effort": 125.00000000000001,
-                "time": 6.9444444444444455,
-                "bugs": 0.01
+                "N1": 6.0,
+                "N2": 6.0,
+                "vocabulary": 9.0,
+                "length": 12.0,
+                "volume": 38.039100017307746,
+                "difficulty": 6.0,
+                "effort": 228.23460010384647,
+                "time": 12.679700005769249,
+                "bugs": 0.012679700005769248
               },
-              "comprehension_complexity": 0.0,
+              "design_complexity": 2.0,
               "fan_in_out": 1.0,
-              "essential_complexity": 1.0,
-              "nesting_depth": 1.0
+              "lines_of_code": 5.0,
+              "parameter_count": 0.0,
+              "abc_metric": {
+                "assignments": 1.0,
+                "branches": 1.0,
+                "conditions": 1.0,
+                "magnitude": 1.73
+              }
             },
             "metadata": {},
             "errors": []
           },
-          "source_info": {"line_start": 303, "line_end": 312}
+          "source_info": {"line_start": 398, "line_end": 407}
         }
       ]
     }
   },
   "hot_spots": "...",
   "error_analysis": "...",
+  "recommendations_count": 1,
   "recommendations": "..."
 }
 ```

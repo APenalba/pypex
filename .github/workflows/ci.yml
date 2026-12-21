@@ -43,6 +43,18 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest --cov-fail-under=95
 
+  test-windows:
+    name: Tests (Windows, Python 3.12)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest --cov-fail-under=95
+
   build:
     name: Build & Package Smoke Tests
     runs-on: ubuntu-latest

@@ -7,6 +7,16 @@ y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Corregido
+
+- Auditoría de métricas y análisis: CFG real de McCabe para `essential_complexity` (`ev(G)`); LCOM4 excluye
+  `__init__`, `__new__` y `__del__`; LOC usa `tokenize`; entidades anidadas se reportan recursivamente en
+  parser, motor y los seis reporteros. La puntuación usa una fórmula monótona común a todos los perfiles y
+  vale 0.0 si todos los archivos fallan al analizarse.
+- Correcciones de CBO/RFC/Fan-In-Out, `design_complexity`, CC, CogC, Halstead y ABC; propagación de perfil y
+  registro a workers paralelos y caché v2 con JSON RFC 8259 estricto.
+- Correcciones de CLI, configuración, Rich, SARIF, JUnit y accesibilidad HTML.
+
 ### Añadido
 
 - **Formatos SARIF y Markdown** (`-f sarif`, `-f markdown`):
@@ -34,6 +44,9 @@ y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
   `high_abc_methods`. Umbrales `15/30/60`, nombre «Métrica ABC» (abreviatura `ABC`), categoría *Tamaño* en
   la metodología del HTML con ejemplos verificados contra el cálculo real, y documentada en
   `pypex-config.example.yaml` y en los README.
+- **`MaintainabilityIndexMetric` (`maintainability_index`)** como métrica opt-in, no registrada entre las
+  métricas por defecto: índice SEI / Visual Studio normalizado de 0 a 100 y `maintainability_risk = 100 - MI`,
+  con umbrales de riesgo 50/62/80 limitados a 100.
 - **Reporte HTML**: gráficos SVG en línea (indicador de puntuación, entidades por nivel y principales
   puntos críticos), botones *Expandir todo / Contraer todo* y exportación a CSV de la tabla de archivos.
 - **Empaquetado**: marcador PEP 561 `pypex/py.typed`.

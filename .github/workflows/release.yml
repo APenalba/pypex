@@ -8,8 +8,25 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest --cov-fail-under=95
+
   release:
     name: GitHub Release
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
