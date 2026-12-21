@@ -1,13 +1,36 @@
 """Módulo para calcular la métrica de complejidad de generadores."""
 
+from collections.abc import Iterator
+
 from astroid import nodes as astroid_nodes
 
-from pypex.metrics._ast_utils import walk_function_body
+from pypex.metrics._ast_utils import (
+    _NESTED_DEF_NODES,
+    iter_function_body,
+    non_overload_methods,
+)
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
 from pypex.services.logging_service import get_logger
 
 logger = get_logger(__name__)
+
+
+def _own_yields(func_node: astroid_nodes.NodeNG) -> Iterator[astroid_nodes.NodeNG]:
+    """``yield`` / ``yield from`` que convierten a ``func_node`` en generador.
+
+    No se entra en funciones, clases ni lambdas anidadas: un ``yield`` dentro de una
+    lambda (``return lambda: (yield 1)``) hace generadora a la lambda, no a la función
+    que la contiene.
+    """
+    pending = list(iter_function_body(func_node))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (*_NESTED_DEF_NODES, astroid_nodes.Lambda)):
+            continue
+        if isinstance(node, (astroid_nodes.Yield, astroid_nodes.YieldFrom)):
+            yield node
+        pending.extend(node.get_children())
 
 
 class GeneratorComplexityMetric(BaseMetric):
@@ -44,13 +67,18 @@ class GeneratorComplexityMetric(BaseMetric):
     - **yield_expressions_count**: Número total de expresiones yield/yield from
     - **Cada yield/yield from cuenta como 1**: Sin diferenciación de tipo
     - **Se cuentan todos los yields**: Independiente de la lógica de control
+    - **Solo los de la propia función**: los ``yield`` de funciones, clases o lambdas
+      anidadas pertenecen a ellas (``return lambda: (yield 1)`` no es un generador)
 
     ## Interpretación de valores:
 
+    Los umbrales son límites estrictos (``valor < umbral``):
+
     - **0**: Función regular, no es un generador
-    - **1-2**: Generador simple, fácil de entender
-    - **3-5**: Generador moderado, revisar lógica
-    - **6+**: Generador complejo, considerar refactoring
+    - **1-2** (``< low = 3``): Generador simple, fácil de entender
+    - **3-5** (``< medium = 6``): Generador moderado, revisar lógica
+    - **6-9** (``< high = 10``): Generador complejo, considerar refactoring
+    - **10+**: Generador muy complejo
 
     ## Ejemplo de cálculo:
 
@@ -124,22 +152,20 @@ class GeneratorComplexityMetric(BaseMetric):
         logger.debug(f"Calculando complejidad de generador para función: {function.name}")
 
         if function.astroid_node is not None:
-            return float(
-                sum(
-                    1
-                    for node in walk_function_body(function.astroid_node)
-                    if isinstance(node, (astroid_nodes.Yield, astroid_nodes.YieldFrom))
-                )
-            )
+            return float(sum(1 for _ in _own_yields(function.astroid_node)))
 
         # Fallback: contador del parser
         return float(function.yield_expressions_count)
 
     def calculate_class(self, cls: Class) -> dict[str, float]:
-        """Calcula estadísticas de complejidad de generador para una clase."""
+        """Calcula estadísticas de complejidad de generador para una clase.
+
+        Los stubs ``@overload`` no tienen implementación y no se cuentan.
+        """
         logger.debug(f"Calculando complejidad de generador para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "average": 0.0,
                 "max": 0.0,
@@ -149,14 +175,14 @@ class GeneratorComplexityMetric(BaseMetric):
 
         method_yields = []
 
-        for method in cls.methods:
+        for method in methods:
             method_yield = self.calculate_function(method)
             method_yields.append(method_yield)
 
         result = {
             "average": sum(method_yields) / len(method_yields),
             "max": max(method_yields),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "generator_methods": float(sum(1 for y in method_yields if y > 0)),
         }
 

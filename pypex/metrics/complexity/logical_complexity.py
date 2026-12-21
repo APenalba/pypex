@@ -2,7 +2,11 @@
 
 from astroid import nodes as astroid_nodes
 
-from pypex.metrics._ast_utils import _NESTED_DEF_NODES, iter_function_body
+from pypex.metrics._ast_utils import (
+    _NESTED_DEF_NODES,
+    iter_function_body,
+    non_overload_methods,
+)
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
 from pypex.services.logging_service import get_logger
@@ -47,9 +51,11 @@ class LogicalComplexityMetric(BaseMetric):
 
     ## Interpretación de valores:
 
-    - **1-2**: Condiciones simples, fáciles de entender y testear
-    - **3-5**: Condiciones moderadas, aceptables pero revisar
-    - **6-10**: Condiciones complejas, considerar simplificación
+    Los umbrales son límites estrictos (``valor < umbral``):
+
+    - **1** (``< low = 2``): Sin operadores lógicos
+    - **2-4** (``< medium = 5``): Condiciones moderadas, aceptables pero revisar
+    - **5-9** (``< high = 10``): Condiciones complejas, considerar simplificación
     - **10+**: Condiciones muy complejas, refactoring urgente
 
     ## ¿Cuándo se aplica?
@@ -157,7 +163,8 @@ class LogicalComplexityMetric(BaseMetric):
         """Calcula estadísticas de complejidad lógica para una clase.
 
         Analiza cada método de la clase para proporcionar estadísticas útiles
-        pero no suma total que no sería comparable con umbrales.
+        pero no suma total que no sería comparable con umbrales. Los stubs
+        ``@overload`` no tienen implementación y no se cuentan.
 
         Args:
             cls: Clase a analizar.
@@ -167,7 +174,8 @@ class LogicalComplexityMetric(BaseMetric):
         """
         logger.debug(f"Calculando complejidad lógica para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "average": 0.0,
                 "max": 0.0,
@@ -178,7 +186,7 @@ class LogicalComplexityMetric(BaseMetric):
 
         method_logicals = []
 
-        for method in cls.methods:
+        for method in methods:
             method_logical = self.calculate_function(method)
             method_logicals.append(method_logical)
 
@@ -186,7 +194,7 @@ class LogicalComplexityMetric(BaseMetric):
             "average": sum(method_logicals) / len(method_logicals),
             "max": max(method_logicals),
             "min": min(method_logicals),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "complex_logic_methods": self.count_high_values(method_logicals),
         }
 

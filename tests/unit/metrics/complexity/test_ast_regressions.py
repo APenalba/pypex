@@ -95,8 +95,10 @@ class TestLambdas:
     @pytest.mark.parametrize(
         "metric_class,expected",
         [
-            (CyclomaticComplexity, 4.0),  # 1 + if-else + if del filtro + and
-            (CognitiveComplexity, 2.0),  # expresión condicional + secuencia and
+            (CyclomaticComplexity, 5.0),  # 1 + if-else + for + if del filtro + and
+            # if-else (1) + for de la comprensión en su rama (1 + 1) + filtro anidado
+            # (1 + 2) + secuencia and (1), como el código equivalente con bucles
+            (CognitiveComplexity, 7.0),
             (NestingDepth, 1.0),  # comprensión
             (EssentialComplexityMetric, 1.0),
             (LogicalComplexityMetric, 2.0),
@@ -193,10 +195,17 @@ class TestCyclomatic:
 
     def test_comprehension_filters_count(self):
         code = "def f(m):\n    return [x for row in m for x in row if x if x > 1]\n"
-        assert _cyclomatic(code) == 3.0
+        # 1 + dos for + dos filtros if
+        assert _cyclomatic(code) == 5.0
 
     def test_generator_expression_filter_counts(self):
-        assert _cyclomatic("def f(v):\n    return sum(x for x in v if x > 0)\n") == 2.0
+        # 1 + for + filtro if
+        assert _cyclomatic("def f(v):\n    return sum(x for x in v if x > 0)\n") == 3.0
+
+    def test_comprehension_for_counts_like_loop(self):
+        comprehension = "def f(items):\n    return [x for x in items]\n"
+        loop = "def f(items):\n    r = []\n    for x in items:\n        r.append(x)\n    return r\n"
+        assert _cyclomatic(comprehension) == _cyclomatic(loop) == 2.0
 
     def test_match_case_guard_and_wildcard(self):
         code = """
@@ -408,10 +417,13 @@ class TestEssentialFinalReturn:
     @pytest.mark.parametrize(
         "code,expected",
         [
-            ("def f(xs):\n    for x in xs:\n        return x\n", 2.0),
-            ("def f(x):\n    while x:\n        if x:\n            return 1\n", 2.0),
-            ("def f(x):\n    if x:\n        return 1\n    print(x)\n", 2.0),
-            ("def f(x):\n    if x:\n        return 1\n    return 0\n", 2.0),
+            # El cuerpo siempre retorna: no hay arista de vuelta, el CFG es una decisión
+            ("def f(xs):\n    for x in xs:\n        return x\n", 1.0),
+            # Salir del bucle desde una rama de su cuerpo es irreducible (ev = v = 3)
+            ("def f(x):\n    while x:\n        if x:\n            return 1\n", 3.0),
+            # Un return temprano equivale a un if-else: estructurado
+            ("def f(x):\n    if x:\n        return 1\n    print(x)\n", 1.0),
+            ("def f(x):\n    if x:\n        return 1\n    return 0\n", 1.0),
             ("def f(x):\n    if x:\n        return 1\n    else:\n        return 0\n", 1.0),
             ("def f(p):\n    with open(p) as h:\n        return h.read()\n", 1.0),
             (
@@ -435,10 +447,12 @@ class TestComprehensionMetrics:
         [
             ("[x for x in xs]", 0.0, 1.0),
             ("[x for x in xs if x]", 1.0, 1.0),
-            ("[x for row in xs for x in row]", 1.0, 2.0),
-            ("[x for row in xs for x in row if x if x > 1]", 3.0, 2.0),
+            # Varias cláusulas for de una misma comprensión: misma profundidad
+            ("[x for row in xs for x in row]", 1.0, 1.0),
+            ("[x for row in xs for x in row if x if x > 1]", 3.0, 1.0),
             ("[[y for y in r] for r in xs]", 0.0, 2.0),
-            ("[[y for y in r for z in y] for r in xs]", 1.0, 3.0),
+            ("[[y for y in r for z in y] for r in xs]", 1.0, 2.0),
+            ("[(x, y) for x in [a for a in xs] for y in xs]", 1.0, 2.0),
         ],
     )
     def test_comprehension_values(self, expression, complexity, depth):

@@ -2,7 +2,10 @@
 
 from astroid import nodes as astroid_nodes
 
-from pypex.metrics._ast_utils import walk_function_body
+from pypex.metrics._ast_utils import (
+    non_overload_methods,
+    walk_function_body,
+)
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
 from pypex.services.logging_service import get_logger
@@ -48,10 +51,13 @@ class ExceptionHandlingComplexityMetric(BaseMetric):
 
     ## Interpretación de valores:
 
-    - **0**: Sin manejo de excepciones (puede ser problemático)
-    - **1-2**: Manejo básico y apropiado
-    - **3-5**: Manejo moderado, revisar si es necesario
-    - **6+**: Manejo complejo, considerar refactoring
+    Los umbrales son límites estrictos (``valor < umbral``):
+
+    - **0**: Sin manejo de excepciones
+    - **1-2** (``< low = 3``): Manejo básico y apropiado
+    - **3-5** (``< medium = 6``): Manejo moderado, revisar si es necesario
+    - **6-8** (``< high = 9``): Manejo complejo, considerar refactoring
+    - **9+**: Muy complejo
 
     ## Ejemplo de cálculo:
 
@@ -132,10 +138,14 @@ class ExceptionHandlingComplexityMetric(BaseMetric):
         )
 
     def calculate_class(self, cls: Class) -> dict[str, float]:
-        """Calcula estadísticas de complejidad de manejo de excepciones para una clase."""
+        """Calcula estadísticas de complejidad de manejo de excepciones para una clase.
+
+        Los stubs ``@overload`` no tienen implementación y no se cuentan.
+        """
         logger.debug(f"Calculando complejidad de excepciones para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "average": 0.0,
                 "max": 0.0,
@@ -145,14 +155,14 @@ class ExceptionHandlingComplexityMetric(BaseMetric):
 
         method_exceptions = []
 
-        for method in cls.methods:
+        for method in methods:
             method_exc = self.calculate_function(method)
             method_exceptions.append(method_exc)
 
         result = {
             "average": sum(method_exceptions) / len(method_exceptions),
             "max": max(method_exceptions),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "methods_with_exceptions": float(sum(1 for e in method_exceptions if e > 0)),
         }
 

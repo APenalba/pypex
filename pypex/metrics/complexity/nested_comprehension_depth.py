@@ -4,6 +4,7 @@ from pypex.metrics._ast_utils import (
     _COMPREHENSION_NODES,
     _NESTED_DEF_NODES,
     iter_function_body,
+    non_overload_methods,
 )
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
@@ -23,13 +24,13 @@ class NestedComprehensionDepthMetric(BaseMetric):
 
     ### Tipos de Anidamiento:
     - **Comprensiones dentro de comprensiones**: [[x for x in row] for row in matrix]
-    - **Generadores anidados**: (item for sublist in data for item in sublist)
+    - **Generadores anidados**: (item for sublist in data for item in sublist), con
+      varias cláusulas ``for`` en una sola comprensión (no añaden profundidad)
     - **Condicionales complejos**: [x for x in items if any(c for c in x if c.isdigit())]
-    - **Múltiples iteradores**: [(x, y) for x in range(3) for y in range(3)]
+    - **Múltiples iteradores**: [(x, y) for x in range(3) for y in range(3)] (profundidad 1)
 
     ### Factores de Complejidad:
     - **Nivel de anidamiento**: Profundidad de estructuras anidadas
-    - **Múltiples iteradores**: for dentro de for incrementa complejidad
     - **Condiciones anidadas**: if dentro de comprensiones anidadas
     - **Combinaciones complejas**: Mezcla de tipos de comprensión
 
@@ -39,17 +40,22 @@ class NestedComprehensionDepthMetric(BaseMetric):
     Nested Depth = max(nesting_level for each comprehension)
 
     ### Elementos que contribuyen:
-    - **nesting_level**: Profundidad máxima de anidamiento; cada cláusula for de una
-      comprensión cuenta como un nivel (`[x for row in m for x in row]` tiene profundidad 2)
+    - **nesting_level**: Profundidad máxima de anidamiento; cada comprensión dentro de
+      otra (en su elemento, iterable o filtro) añade un nivel. Las cláusulas ``for`` de
+      una misma comprensión están a la misma profundidad: ``[x for row in m for x in row]``
+      tiene profundidad 1 y ``[(x, y) for x in [a for a in data] for y in items]``, 2
     - **Se evalúa por función**: Máximo entre todas las comprensiones
     - **Anidamiento real**: No cuenta comprensiones separadas
 
     ## Interpretación de valores:
 
+    Los umbrales son límites estrictos (``valor < umbral``):
+
     - **0**: Sin comprensiones
-    - **1**: Comprensiones simples, sin anidamiento
-    - **2**: Anidamiento moderado, aún legible
-    - **3+**: Anidamiento profundo, considerar refactoring
+    - **1** (``< low = 2``): Comprensiones sin anidamiento
+    - **2** (``< medium = 3``): Anidamiento moderado, aún legible
+    - **3** (``< high = 4``): Anidamiento profundo, considerar refactoring
+    - **4+**: Muy profundo
 
     ## Ejemplo de cálculo:
 
@@ -135,8 +141,9 @@ class NestedComprehensionDepthMetric(BaseMetric):
                 return
 
             if isinstance(node, _COMPREHENSION_NODES):
-                # Cada for de la comprensión es un nivel de iteración anidada
-                current_depth += max(1, len(node.generators))
+                # Solo una comprensión dentro de otra añade un nivel: varias cláusulas
+                # for de la misma comprensión están a la misma profundidad
+                current_depth += 1
                 max_depth = max(max_depth, current_depth)
 
             for child in node.get_children():
@@ -148,10 +155,14 @@ class NestedComprehensionDepthMetric(BaseMetric):
         return max_depth
 
     def calculate_class(self, cls: Class) -> dict[str, float]:
-        """Calcula estadísticas de profundidad de comprensión anidada para una clase."""
+        """Calcula estadísticas de profundidad de comprensión anidada para una clase.
+
+        Los stubs ``@overload`` no tienen implementación y no se cuentan.
+        """
         logger.debug(f"Calculando profundidad de comprensión anidada para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "max_depth": 0.0,
                 "average_depth": 0.0,
@@ -161,14 +172,14 @@ class NestedComprehensionDepthMetric(BaseMetric):
 
         method_depths = []
 
-        for method in cls.methods:
+        for method in methods:
             method_depth = self.calculate_function(method)
             method_depths.append(method_depth)
 
         result = {
             "max_depth": max(method_depths),
             "average_depth": sum(method_depths) / len(method_depths),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "methods_with_nested": float(sum(1 for d in method_depths if d > 1)),
         }
 

@@ -6,9 +6,11 @@ from itertools import pairwise
 from astroid import nodes as astroid_nodes
 
 from pypex.metrics._ast_utils import (
+    _COMPREHENSION_NODES,
     _NESTED_DEF_NODES,
     is_elif_branch,
     iter_function_body,
+    non_overload_methods,
     walk_function_body,
 )
 from pypex.metrics.base import BaseMetric
@@ -22,9 +24,10 @@ def _method_receivers(func_node: astroid_nodes.FunctionDef) -> set[str]:
     """Nombres con los que un método se llama a sí mismo: su primer parámetro y su clase.
 
     ``@staticmethod`` no recibe instancia ni clase, así que solo cuenta el nombre de la
-    clase (``Clase.metodo()``).
+    clase (``Clase.metodo()``). La clase es el ámbito que contiene la definición, aunque
+    el método esté dentro de un bloque ``if``/``try`` del cuerpo de la clase.
     """
-    receivers = {func_node.parent.name}
+    receivers = {func_node.parent.frame().name}
     positional = [*func_node.args.posonlyargs, *(func_node.args.args or [])]
     if positional and func_node.type != "staticmethod":
         receivers.add(positional[0].name)
@@ -37,9 +40,10 @@ def _calls_itself(call: astroid_nodes.Call, func_node: astroid_nodes.FunctionDef
     En una función, ``nombre()`` solo es recursiva si el nombre se resuelve a la propia
     definición (no a una variable o función local que la oculte). En un método,
     ``nombre()`` no lo es (el ámbito de clase no es visible): solo ``self.nombre()``,
-    ``cls.nombre()`` o ``Clase.nombre()``.
+    ``cls.nombre()`` o ``Clase.nombre()``. Un método definido dentro de un ``if`` o un
+    ``try`` del cuerpo de la clase sigue siendo un método.
     """
-    if isinstance(func_node.parent, astroid_nodes.ClassDef):
+    if func_node.is_method():
         return _is_receiver_call(call.func, func_node)
     return _is_name_call(call.func, func_node)
 
@@ -90,6 +94,9 @@ class CognitiveComplexity(BaseMetric):
     - `for` / `async for` / `while`
     - cada `except` / `except*`
     - `match` (una sola vez; cada `case` suma +0)
+    - en una comprensión, cada cláusula `for` y cada filtro `if`, igual que el código
+      equivalente con bucles e `if` anidados: cada cláusula anida a las siguientes
+      (`[x for x in xs]` → +1; `[y for x in xs if x for y in x]` → 1 + 2 + 3 = +6)
 
     ### Incremento híbrido (+1 sin penalización de anidamiento):
     - cada `elif` y el `else` de un `if`
@@ -104,7 +111,10 @@ class CognitiveComplexity(BaseMetric):
       `Clase.<nombre>()`. La recursión indirecta (`a` → `b` → `a`) no se detecta.
 
     ### Estructuras que incrementan el anidamiento de su cuerpo:
-    - `if` / `elif` / `else`, expresión condicional y lambdas en línea
+    - `if` / `elif` / `else`, expresión condicional y lambdas en línea (los valores
+      por defecto de una lambda se evalúan fuera de ella, al nivel de la expresión)
+    - cada cláusula `for` / `if` de una comprensión (para las cláusulas siguientes y la
+      expresión del elemento)
     - `for` / `while` (y su `else`)
     - `except` y `else` de `try` (el cuerpo de `try` y `finally` no anidan)
     - cada `case` de un `match`
@@ -122,11 +132,12 @@ class CognitiveComplexity(BaseMetric):
 
     ## Interpretación de valores:
 
-    - **0-5**: **Bajo** - Código muy fácil de entender
-    - **6-10**: **Moderado** - Código fácil de entender
-    - **11-15**: **Alto** - Código difícil de entender, considerar refactoring
-    - **16-25**: **Muy alto** - Código muy difícil de entender, refactoring recomendado
-    - **25+**: **Extremo** - Código extremadamente difícil, refactoring urgente
+    Los umbrales son límites estrictos (``valor < umbral``):
+
+    - **0-14** (``< low = 15``): **Baja** - Código fácil de entender
+    - **15-24** (``< medium = 25``): **Media** - Considerar simplificar
+    - **25-49** (``< high = 50``): **Alta** - Difícil de entender, refactoring recomendado
+    - **50+**: **Muy alta** - Extremadamente difícil, refactoring urgente
 
     ## ¿Cuándo se aplica?
 
@@ -136,23 +147,11 @@ class CognitiveComplexity(BaseMetric):
     - Mejor predictor de dificultad de mantenimiento que la complejidad ciclomática
     - Útil para establecer límites en revisiones de código
 
-    **❓ CLASES**: Aplicación limitada, principalmente para decoradores
-    - La definición de clase en sí no suele tener flujo de control
-    - Principalmente útil para analizar decoradores complejos
-    - Los métodos se analizan individualmente
-    - En la mayoría de casos devuelve valores muy bajos o cero
+    **✅ CLASES**: estadísticas (media, máximo, mínimo) de la complejidad de sus
+    métodos, sin contar los stubs ``@overload``; una clase sin métodos devuelve todo 0.
 
-    **❓ MÓDULOS**: Aplicación limitada, solo para código a nivel de módulo
-    - Analiza únicamente el código ejecutable directo del módulo
-    - No incluye funciones ni clases (se analizan por separado)
-    - Útil para scripts con lógica a nivel de módulo
-    - En muchos casos devuelve cero (módulos solo con definiciones)
-
-    **❓ PROYECTOS**: Aplicación teórica, principalmente para análisis de dependencias
-    - No es una aplicación estándar de complejidad cognitiva
-    - Podría usarse para analizar patrones de dependencias complejas
-    - Generalmente no se usa en la práctica
-    - En la mayoría de casos devuelve valores muy bajos
+    **❌ MÓDULOS Y PROYECTOS**: la métrica no los calcula directamente
+    (``calculate_module`` y ``calculate_project`` devuelven ``None``).
 
     ## Diferencias con Complejidad Ciclomática:
 
@@ -197,20 +196,20 @@ class CognitiveComplexity(BaseMetric):
 
     NAME = "cognitive_complexity"
     DESCRIPTION = "Mide la dificultad de comprensión del código para los desarrolladores."
-    # Basado en investigación de SonarSource y mejores prácticas:
-    # - 0-15: Fácil de entender
-    # - 16-25: Moderadamente complejo
-    # - 26+: Difícil de entender, refactoring recomendado
+    # Basado en SonarSource (límites estrictos, ``valor < umbral``):
     DEFAULT_THRESHOLDS = {
-        "low": 15.0,  # 0-15: fácil de entender
-        "medium": 25.0,  # 16-25: moderadamente complejo
-        "high": 50.0,  # 26+: difícil de entender
+        "low": 15.0,  # 0-14: fácil de entender
+        "medium": 25.0,  # 15-24: moderadamente complejo
+        "high": 50.0,  # 25-49: difícil de entender; 50+: muy difícil
     }
 
     def _calculate_cognitive_complexity_astroid(
         self, node: astroid_nodes.NodeNG, nesting_level: int = 0
     ) -> int:
         """Calcula la complejidad cognitiva de un nodo Astroid según SonarSource.
+
+        Usa una pila explícita para soportar árboles profundos (p. ej. cadenas largas
+        de operadores binarios o expresiones ternarias anidadas) sin ``RecursionError``.
 
         Args:
             node: Nodo Astroid a analizar.
@@ -219,28 +218,41 @@ class CognitiveComplexity(BaseMetric):
         Returns:
             int: Complejidad cognitiva.
         """
-        if isinstance(node, _NESTED_DEF_NODES):
-            # Las definiciones anidadas no suman a la función contenedora
-            return 0
-
-        match node:
-            case astroid_nodes.Lambda():
-                # Una lambda en línea incrementa el anidamiento de su cuerpo
-                return self._calculate_cognitive_complexity_astroid(node.body, nesting_level + 1)
-            case astroid_nodes.If():
-                return self._complexity_if(node, nesting_level)
-            case astroid_nodes.IfExp():
-                return self._complexity_if_exp(node, nesting_level)
-            case astroid_nodes.For() | astroid_nodes.While():  # For incluye AsyncFor
-                return self._complexity_loop(node, nesting_level)
-            case astroid_nodes.Try() | astroid_nodes.TryStar():
-                return self._complexity_try(node, nesting_level)
-            case astroid_nodes.Match():
-                return self._complexity_match(node, nesting_level)
-            case astroid_nodes.BoolOp():
-                return self._complexity_bool_op(node, nesting_level)
-            case _:
-                return self._sum_nodes(node.get_children(), nesting_level)
+        complexity = 0
+        pending: list[tuple[astroid_nodes.NodeNG, int]] = [(node, nesting_level)]
+        while pending:
+            current, level = pending.pop()
+            if isinstance(current, _NESTED_DEF_NODES):
+                continue
+            if isinstance(current, _COMPREHENSION_NODES):
+                complexity += self._enqueue_comprehension(current, level, pending)
+                continue
+            match current:
+                case astroid_nodes.Lambda():
+                    defaults = [
+                        *current.args.defaults,
+                        *(default for default in current.args.kw_defaults if default is not None),
+                    ]
+                    pending.append((current.body, level + 1))
+                    pending.extend((d, level) for d in defaults)
+                case astroid_nodes.If():
+                    complexity += self._enqueue_if(current, level, pending)
+                case astroid_nodes.IfExp():
+                    complexity += 1 + level
+                    pending.append((current.orelse, level + 1))
+                    pending.append((current.body, level + 1))
+                    pending.append((current.test, level))
+                case astroid_nodes.For() | astroid_nodes.While():  # For incluye AsyncFor
+                    complexity += self._enqueue_loop(current, level, pending)
+                case astroid_nodes.Try() | astroid_nodes.TryStar():
+                    complexity += self._enqueue_try(current, level, pending)
+                case astroid_nodes.Match():
+                    complexity += self._enqueue_match(current, level, pending)
+                case astroid_nodes.BoolOp():
+                    complexity += self._enqueue_bool_op(current, level, pending)
+                case _:
+                    pending.extend((child, level) for child in current.get_children())
+        return complexity
 
     def _sum_nodes(self, nodes: Iterable[astroid_nodes.NodeNG], nesting_level: int) -> int:
         """Suma la complejidad cognitiva de varios nodos al mismo nivel de anidamiento."""
@@ -248,116 +260,129 @@ class CognitiveComplexity(BaseMetric):
             self._calculate_cognitive_complexity_astroid(child, nesting_level) for child in nodes
         )
 
-    def _complexity_if(self, node: astroid_nodes.If, nesting_level: int) -> int:
-        """Complejidad de una cadena if / elif / else.
-
-        El ``if`` suma +1 más el anidamiento; cada ``elif`` y el ``else`` final suman +1
-        sin penalización de anidamiento. Los cuerpos se recorren un nivel más adentro.
-        """
+    @staticmethod
+    def _enqueue_if(
+        node: astroid_nodes.If,
+        nesting_level: int,
+        pending: list[tuple[astroid_nodes.NodeNG, int]],
+    ) -> int:
+        """Complejidad de una cadena ``if / elif / else`` encolando sus subnodos."""
         complexity = 1 + nesting_level
         current = node
         while True:
-            complexity += self._calculate_cognitive_complexity_astroid(current.test, nesting_level)
-            complexity += self._sum_nodes(current.body, nesting_level + 1)
+            pending.append((current.test, nesting_level))
+            pending.extend((stmt, nesting_level + 1) for stmt in current.body)
             if is_elif_branch(current):
                 current = current.orelse[0]
                 complexity += 1  # elif: incremento híbrido
                 continue
             if current.orelse:
                 complexity += 1  # else: incremento híbrido
-                complexity += self._sum_nodes(current.orelse, nesting_level + 1)
+                pending.extend((stmt, nesting_level + 1) for stmt in current.orelse)
             return complexity
 
-    def _complexity_if_exp(self, node: astroid_nodes.IfExp, nesting_level: int) -> int:
-        """Expresión condicional: +1 (con anidamiento) y sus ramas un nivel más adentro.
-
-        Como en ``_complexity_if``, la condición se evalúa al nivel de la propia
-        expresión: solo sus ramas quedan anidadas.
-        """
-        test = self._calculate_cognitive_complexity_astroid(node.test, nesting_level)
-        branches = self._sum_nodes([node.body, node.orelse], nesting_level + 1)
-        return 1 + nesting_level + test + branches
-
-    def _complexity_loop(
-        self, node: astroid_nodes.For | astroid_nodes.While, nesting_level: int
+    @staticmethod
+    def _enqueue_comprehension(
+        node: astroid_nodes.NodeNG,
+        nesting_level: int,
+        pending: list[tuple[astroid_nodes.NodeNG, int]],
     ) -> int:
-        """Bucle ``for``/``while``: +1 (con anidamiento), su cabecera, cuerpo y ``else``."""
+        """Comprensión: cada ``for`` y cada filtro ``if`` como su desazucarado anidado."""
+        complexity = 0
+        level = nesting_level
+        for generator in node.generators:
+            complexity += 1 + level
+            pending.append((generator.iter, level))
+            level += 1
+            for condition in generator.ifs:
+                complexity += 1 + level
+                pending.append((condition, level))
+                level += 1
+        elements = (
+            [node.key, node.value] if isinstance(node, astroid_nodes.DictComp) else [node.elt]
+        )
+        pending.extend((elt, level) for elt in elements)
+        return complexity
+
+    @staticmethod
+    def _enqueue_loop(
+        node: astroid_nodes.For | astroid_nodes.While,
+        nesting_level: int,
+        pending: list[tuple[astroid_nodes.NodeNG, int]],
+    ) -> int:
+        """Bucle ``for``/``while``: +1 (con anidamiento), cabecera, cuerpo y ``else``."""
+        complexity = 1 + nesting_level
         header_nodes = (
             [node.target, node.iter] if isinstance(node, astroid_nodes.For) else [node.test]
         )
-        header = self._sum_nodes(header_nodes, nesting_level)
-        return 1 + nesting_level + header + self._complexity_loop_blocks(node, nesting_level)
+        pending.extend((h, nesting_level) for h in header_nodes)
+        pending.extend((stmt, nesting_level + 1) for stmt in node.body)
+        if node.orelse:
+            complexity += 1
+            pending.extend((stmt, nesting_level + 1) for stmt in node.orelse)
+        return complexity
 
-    def _complexity_match(self, node: astroid_nodes.Match, nesting_level: int) -> int:
-        """``match``: +1 (con anidamiento), el sujeto y la guarda y el cuerpo de cada ``case``.
-
-        Cada guarda (``case x if cond``) es una condición más: suma +1 sin anidamiento
-        (como un ``elif``) y su expresión se evalúa al nivel del ``match``, igual que la
-        condición de un ``if``.
-        """
+    @staticmethod
+    def _enqueue_match(
+        node: astroid_nodes.Match,
+        nesting_level: int,
+        pending: list[tuple[astroid_nodes.NodeNG, int]],
+    ) -> int:
+        """``match``: +1 (con anidamiento), sujeto, guardas y cuerpos de cada ``case``."""
         complexity = 1 + nesting_level
-        complexity += self._calculate_cognitive_complexity_astroid(node.subject, nesting_level)
+        pending.append((node.subject, nesting_level))
         for case in node.cases:
             if case.guard is not None:
-                complexity += 1 + self._calculate_cognitive_complexity_astroid(
-                    case.guard, nesting_level
-                )
-            complexity += self._sum_nodes(case.body, nesting_level + 1)
+                complexity += 1
+                pending.append((case.guard, nesting_level))
+            pending.extend((stmt, nesting_level + 1) for stmt in case.body)
         return complexity
 
-    def _complexity_loop_blocks(
-        self,
-        node: astroid_nodes.For | astroid_nodes.AsyncFor | astroid_nodes.While,
+    @staticmethod
+    def _enqueue_try(
+        node: astroid_nodes.Try | astroid_nodes.TryStar,
         nesting_level: int,
+        pending: list[tuple[astroid_nodes.NodeNG, int]],
     ) -> int:
-        """Cuerpo y ``else`` de un bucle; el ``else`` suma +1 sin anidamiento."""
-        complexity = self._sum_nodes(node.body, nesting_level + 1)
-        if node.orelse:
-            complexity += 1 + self._sum_nodes(node.orelse, nesting_level + 1)
-        return complexity
-
-    def _complexity_try(
-        self, node: astroid_nodes.Try | astroid_nodes.TryStar, nesting_level: int
-    ) -> int:
-        """Complejidad de try / except / else / finally.
-
-        ``try`` y ``finally`` no suman ni anidan; cada ``except`` suma +1 más el anidamiento
-        y anida su cuerpo; el ``else`` suma +1 sin anidamiento y anida su cuerpo.
-        """
-        complexity = self._sum_nodes(node.body, nesting_level)
+        """Complejidad de ``try / except / else / finally``."""
+        complexity = 0
+        pending.extend((stmt, nesting_level) for stmt in node.body)
         for handler in node.handlers:
             complexity += 1 + nesting_level
             if handler.type is not None:
-                complexity += self._calculate_cognitive_complexity_astroid(
-                    handler.type, nesting_level
-                )
-            complexity += self._sum_nodes(handler.body, nesting_level + 1)
+                pending.append((handler.type, nesting_level))
+            pending.extend((stmt, nesting_level + 1) for stmt in handler.body)
         if node.orelse:
-            complexity += 1 + self._sum_nodes(node.orelse, nesting_level + 1)
-        complexity += self._sum_nodes(node.finalbody, nesting_level)
+            complexity += 1
+            pending.extend((stmt, nesting_level + 1) for stmt in node.orelse)
+        pending.extend((stmt, nesting_level) for stmt in node.finalbody)
         return complexity
 
-    def _complexity_bool_op(self, node: astroid_nodes.BoolOp, nesting_level: int) -> int:
-        """Complejidad de una expresión booleana según SonarSource.
-
-        Suma +1 por cada secuencia contigua de operadores iguales, leyendo los operadores
-        de izquierda a derecha tras aplanar los ``BoolOp`` anidados (``a and b or c`` → +2).
-        """
+    @staticmethod
+    def _enqueue_bool_op(
+        node: astroid_nodes.BoolOp,
+        nesting_level: int,
+        pending: list[tuple[astroid_nodes.NodeNG, int]],
+    ) -> int:
+        """Complejidad de una expresión booleana según SonarSource (iterativa)."""
         operators: list[str] = []
         leaves: list[astroid_nodes.NodeNG] = []
-
-        def flatten(bool_op: astroid_nodes.BoolOp) -> None:
-            for index, value in enumerate(bool_op.values):
-                if index:
-                    operators.append(bool_op.op)
-                if isinstance(value, astroid_nodes.BoolOp):
-                    flatten(value)
-                else:
-                    leaves.append(value)
-
-        flatten(node)
+        stack: list[astroid_nodes.NodeNG | str] = [node]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                operators.append(item)
+            elif isinstance(item, astroid_nodes.BoolOp):
+                values = item.values
+                for idx in range(len(values) - 1, -1, -1):
+                    stack.append(values[idx])
+                    if idx > 0:
+                        stack.append(item.op)
+            else:
+                leaves.append(item)
         sequences = 1 + sum(1 for left, right in pairwise(operators) if left != right)
-        return sequences + self._sum_nodes(leaves, nesting_level)
+        pending.extend((leaf, nesting_level) for leaf in leaves)
+        return sequences
 
     def calculate_function(self, function: Function) -> float:
         """Calcula la complejidad cognitiva de una función.
@@ -385,7 +410,7 @@ class CognitiveComplexity(BaseMetric):
         logger.debug(f"No hay nodo AST disponible para {function.name}")
         return 0.0
 
-    def calculate_class(self, cls: Class) -> dict[str, float] | None:
+    def calculate_class(self, cls: Class) -> dict[str, float]:
         """Calcula estadísticas de complejidad cognitiva para una clase.
 
         Analiza la complejidad cognitiva de los métodos de la clase para
@@ -394,20 +419,28 @@ class CognitiveComplexity(BaseMetric):
         Args:
             cls: Clase a analizar.
 
+        Los stubs ``@overload`` no tienen implementación y no se cuentan.
+
         Returns:
-            Optional[Dict[str, float]]: Estadísticas de complejidad cognitiva de la clase,
-                                      o None si no hay métodos.
+            Dict[str, float]: Estadísticas de complejidad cognitiva de la clase (todo 0
+            si no tiene métodos).
         """
         logger.debug(f"Calculando estadísticas de complejidad cognitiva para clase: {cls.name}")
 
-        if not cls.methods:
-            logger.debug(f"Clase {cls.name} sin métodos - devolviendo None")
-            return None
+        methods = non_overload_methods(cls)
+        if not methods:
+            return {
+                "average": 0.0,
+                "max": 0.0,
+                "min": 0.0,
+                "method_count": 0.0,
+                "high_complexity_methods": 0.0,
+            }
 
         method_complexities = []
 
         # Calcular complejidad para cada método
-        for method in cls.methods:
+        for method in methods:
             method_complexity = self.calculate_function(method)
             method_complexities.append(method_complexity)
 
@@ -416,7 +449,7 @@ class CognitiveComplexity(BaseMetric):
             "average": sum(method_complexities) / len(method_complexities),
             "max": max(method_complexities),
             "min": min(method_complexities),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "high_complexity_methods": self.count_high_values(method_complexities),
         }
 

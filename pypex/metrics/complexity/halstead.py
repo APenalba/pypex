@@ -12,11 +12,11 @@ from pypex.metrics._ast_utils import (
     is_elif_branch,
     iter_function_body,
     iter_module_functions,
+    non_overload_methods,
 )
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.parser.code_entities import (
     Class,
-    CodeEntity,
     Function,
     Module,
     Project,
@@ -47,8 +47,9 @@ _KEYWORD_OPERATORS: tuple[tuple[type[astroid_nodes.NodeNG], str], ...] = (
     (astroid_nodes.Delete, "del"),
     (astroid_nodes.Call, "()"),
     (astroid_nodes.Subscript, "[]"),
-    (astroid_nodes.Assign, "="),
     (astroid_nodes.NamedExpr, ":="),
+    (astroid_nodes.Pass, "pass"),
+    (astroid_nodes.Lambda, "lambda"),
 )
 
 
@@ -86,6 +87,76 @@ def _count_ann_assign(
     operators[":"] += 1
     if node.value is not None:
         operators["="] += 1
+
+
+def _count_assign(
+    node: astroid_nodes.Assign, operators: Counter[str], operands: Counter[str]
+) -> None:
+    """Un ``=`` por destino: ``a = b = c = 1`` tiene tres operadores ``=``."""
+    operators["="] += len(node.targets)
+
+
+def _count_type_alias(node: Any, operators: Counter[str], operands: Counter[str]) -> None:
+    """``type X = ...``: la palabra clave ``type`` y su ``=``."""
+    operators["type"] += 1
+    operators["="] += 1
+
+
+def _count_import(
+    node: astroid_nodes.Import, operators: Counter[str], operands: Counter[str]
+) -> None:
+    operators["import"] += 1
+    _count_import_names(node.names, operators, operands)
+
+
+def _count_import_from(
+    node: astroid_nodes.ImportFrom, operators: Counter[str], operands: Counter[str]
+) -> None:
+    operators["from"] += 1
+    operators["import"] += 1
+    operands["." * (node.level or 0) + (node.modname or "")] += 1
+    _count_import_names(node.names, operators, operands)
+
+
+def _count_import_names(
+    names: list[tuple[str, str | None]], operators: Counter[str], operands: Counter[str]
+) -> None:
+    """Cada nombre importado es un operando; cada alias, un ``as`` y otro operando."""
+    for name, alias in names:
+        operands[name] += 1
+        if alias is not None:
+            operators["as"] += 1
+            operands[alias] += 1
+
+
+def _count_scope_declaration(node: Any, operators: Counter[str], operands: Counter[str]) -> None:
+    """``global`` / ``nonlocal`` y los nombres que declaran."""
+    operators["global" if isinstance(node, astroid_nodes.Global) else "nonlocal"] += 1
+    for name in node.names:
+        operands[name] += 1
+
+
+def _count_slice(
+    node: astroid_nodes.Slice, operators: Counter[str], operands: Counter[str]
+) -> None:
+    """Un ``:`` por separador de la rebanada (``a[1:2]`` uno, ``a[::2]`` dos)."""
+    operators[":"] += 1 + int(node.step is not None)
+
+
+def _count_starred(node: Any, operators: Counter[str], operands: Counter[str]) -> None:
+    """Desempaquetado ``*iterable`` (en llamadas, literales o destinos de asignación)."""
+    operators["*"] += 1
+
+
+def _count_keyword(
+    node: astroid_nodes.Keyword, operators: Counter[str], operands: Counter[str]
+) -> None:
+    """Argumento por nombre ``k=v`` (operador ``=`` y operando ``k``) o ``**kwargs``."""
+    if node.arg is None:
+        operators["**"] += 1
+        return
+    operators["="] += 1
+    operands[node.arg] += 1
 
 
 def _count_compare(
@@ -136,7 +207,7 @@ def _count_try(node: Any, operators: Counter[str], operands: Counter[str]) -> No
 def _count_comprehension(
     node: astroid_nodes.Comprehension, operators: Counter[str], operands: Counter[str]
 ) -> None:
-    operators["for"] += 1
+    operators["async for" if node.is_async else "for"] += 1
     if node.ifs:
         operators["if"] += len(node.ifs)
 
@@ -157,6 +228,14 @@ _NODE_COUNTERS: tuple[tuple[tuple[type[astroid_nodes.NodeNG], ...], _NodeCounter
     ((astroid_nodes.For, astroid_nodes.While), _count_loop),
     ((astroid_nodes.Try, astroid_nodes.TryStar), _count_try),
     ((astroid_nodes.Comprehension,), _count_comprehension),
+    ((astroid_nodes.Assign,), _count_assign),
+    ((astroid_nodes.TypeAlias,), _count_type_alias),
+    ((astroid_nodes.Import,), _count_import),
+    ((astroid_nodes.ImportFrom,), _count_import_from),
+    ((astroid_nodes.Global, astroid_nodes.Nonlocal), _count_scope_declaration),
+    ((astroid_nodes.Slice,), _count_slice),
+    ((astroid_nodes.Starred,), _count_starred),
+    ((astroid_nodes.Keyword,), _count_keyword),
 )
 
 
@@ -302,16 +381,20 @@ class HalsteadMetric(BaseMetric):
     ## ¿Cómo se identifican operadores y operandos?
 
     ### Operadores típicos en Python:
-    - **Aritméticos**: +, -, *, /, //, %, **
-    - **Comparación**: ==, !=, <, >, <=, >=, is, in
-    - **Lógicos**: and, or, not
-    - **Asignación**: =, +=, -=, *=, etc.
-    - **Control de flujo**: if, elif, else, for, while, break, continue
-    - **Funciones**: def, return, yield, lambda
-    - **Clases**: class, self
-    - **Excepciones**: try, except, finally, raise
-    - **Importaciones**: import, from, as
-    - **Acceso**: ., [], ()
+    - **Aritméticos y unarios**: +, -, *, /, //, %, **, @, ~, not, <<, >>, &, |, ^
+    - **Comparación**: ==, !=, <, >, <=, >=, is, is not, in, not in
+    - **Lógicos**: and, or
+    - **Asignación**: ``=`` (uno por destino: ``a = b = 1`` cuenta dos), ``+=`` y demás
+      aumentadas, ``:`` de anotación, ``:=``, ``=`` de cada argumento por nombre
+      (``f(k=v)``) y ``type X = ...``
+    - **Control de flujo**: if, elif, else, if-else (ternario), for, async for (también
+      en comprensiones), while, break, continue, pass, match, case
+    - **Funciones**: return, yield, yield from, await, lambda, ``*`` y ``**`` de
+      desempaquetado
+    - **Excepciones**: try, except, finally, raise, assert
+    - **Ámbito e importaciones**: import, from, as, global, nonlocal, del, with,
+      async with
+    - **Acceso**: ``.``, ``[]``, ``:`` de las rebanadas, ``()``
 
     ### Operandos típicos en Python:
     - **Variables**: nombres de variables locales y globales
@@ -383,7 +466,9 @@ class HalsteadMetric(BaseMetric):
     - Identificación de módulos sobrecargados
     - Planificación de división de módulos
 
-    **✅ PROYECTOS**: Aplicación agregada muy valiosa
+    **✅ PROYECTOS**: Aplicación agregada muy valiosa, mediante ``calculate_project``
+    (como en toda métrica, ``calculate`` rechaza un ``Project`` con
+    ``InvalidEntityError``)
     - Métricas de complejidad general del proyecto
     - Comparación entre proyectos
     - Tracking de evolución de complejidad
@@ -546,7 +631,8 @@ class HalsteadMetric(BaseMetric):
         """Calcula estadísticas de métricas de Halstead para una clase.
 
         En lugar de agregar conteos (que no serían comparables con umbrales),
-        calcula estadísticas útiles e interpretables de los métodos de la clase.
+        calcula estadísticas útiles e interpretables de los métodos de la clase. Los
+        stubs ``@overload`` no tienen implementación y no se cuentan.
 
         Args:
             cls: Clase a analizar.
@@ -556,8 +642,9 @@ class HalsteadMetric(BaseMetric):
         """
         logger.debug(f"Calculando estadísticas de Halstead para clase: {cls.name}")
 
-        volumes, difficulties = self._volumes_and_difficulties(cls.methods)
-        method_count = float(len(cls.methods))
+        methods = non_overload_methods(cls)
+        volumes, difficulties = self._volumes_and_difficulties(methods)
+        method_count = float(len(methods))
         if not volumes:
             return {
                 **_EMPTY_SUMMARY,
@@ -648,27 +735,6 @@ class HalsteadMetric(BaseMetric):
             "project_volume_distribution": _std(volumes),
             "module_volume_distribution": _module_volume_distribution(per_module),
         }
-
-    def calculate(self, entity: CodeEntity) -> dict[str, float] | None:
-        """Calcula las métricas de Halstead para una entidad específica.
-
-        Args:
-            entity: Entidad de código a analizar.
-
-        Returns:
-            Union[Dict[str, float], None]: Métricas de Halstead para la entidad.
-        """
-        if isinstance(entity, Function):
-            return self.calculate_function(entity)
-        elif isinstance(entity, Class):
-            return self.calculate_class(entity)
-        elif isinstance(entity, Module):
-            return self.calculate_module(entity)
-        elif isinstance(entity, Project):
-            return self.calculate_project(entity)
-        else:
-            logger.warning(f"Tipo de entidad no soportado: {type(entity)}")
-            return None
 
     @staticmethod
     def aggregate_result(

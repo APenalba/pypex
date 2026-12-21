@@ -4,12 +4,22 @@ from pypex.metrics._ast_utils import (
     _COMPREHENSION_NODES,
     _NESTED_DEF_NODES,
     iter_function_body,
+    non_overload_methods,
+    walk_function_body,
 )
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
 from pypex.services.logging_service import get_logger
 
 logger = get_logger(__name__)
+
+
+def _has_comprehension(function: Function) -> bool:
+    """Indica si el cuerpo de la función (sin definiciones anidadas) usa comprensiones."""
+    node = function.astroid_node
+    if node is None:
+        return False
+    return any(isinstance(child, _COMPREHENSION_NODES) for child in walk_function_body(node))
 
 
 class ComprehensionComplexityMetric(BaseMetric):
@@ -47,10 +57,12 @@ class ComprehensionComplexityMetric(BaseMetric):
 
     ## Interpretación de valores:
 
-    - **0**: Sin comprensiones, código tradicional
-    - **1-2**: Comprensiones simples, fáciles de leer
-    - **3-5**: Comprensiones moderadas, revisar claridad
-    - **6+**: Comprensiones complejas, considerar refactoring
+    Los umbrales son límites estrictos (``valor < umbral``):
+
+    - **0-1** (``< low = 2``): Sin comprensiones o comprensiones simples
+    - **2-4** (``< medium = 5``): Comprensiones moderadas, revisar claridad
+    - **5-7** (``< high = 8``): Comprensiones complejas, considerar refactoring
+    - **8+**: Muy complejas
 
     ## Ejemplo de cálculo:
 
@@ -141,10 +153,16 @@ class ComprehensionComplexityMetric(BaseMetric):
         return total_complexity
 
     def calculate_class(self, cls: Class) -> dict[str, float]:
-        """Calcula estadísticas de complejidad de comprensión para una clase."""
+        """Calcula estadísticas de complejidad de comprensión para una clase.
+
+        ``methods_with_comprehensions`` cuenta los métodos que usan alguna comprensión,
+        aunque sea simple y su complejidad valga 0. Los stubs ``@overload`` no tienen
+        implementación y no se cuentan.
+        """
         logger.debug(f"Calculando complejidad de comprensión para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "average": 0.0,
                 "max": 0.0,
@@ -153,16 +171,19 @@ class ComprehensionComplexityMetric(BaseMetric):
             }
 
         method_comprehensions = []
+        methods_with_comprehensions = 0
 
-        for method in cls.methods:
+        for method in methods:
             method_comp = self.calculate_function(method)
             method_comprehensions.append(method_comp)
+            # Una comprensión simple ([x for x in items]) puntúa 0 pero existe
+            methods_with_comprehensions += _has_comprehension(method)
 
         result = {
             "average": sum(method_comprehensions) / len(method_comprehensions),
             "max": max(method_comprehensions),
-            "method_count": float(len(cls.methods)),
-            "methods_with_comprehensions": float(sum(1 for c in method_comprehensions if c > 0)),
+            "method_count": float(len(methods)),
+            "methods_with_comprehensions": float(methods_with_comprehensions),
         }
 
         return result

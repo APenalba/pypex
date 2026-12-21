@@ -8,6 +8,7 @@ import math
 
 import pytest
 
+from pypex.metrics.base import InvalidEntityError
 from pypex.metrics.complexity.halstead import HalsteadMetric
 from pypex.parser.code_entities import Class, Function, Module, Project
 from tests.unit.metrics.test_utils import AssertionHelpers, TestEntityFactory
@@ -36,7 +37,7 @@ def _dense_function(name: str, statements: int) -> Function:
 
 
 def _empty_function(name: str) -> Function:
-    """Función real cuyo cuerpo es solo ``pass`` (sin operadores ni operandos)."""
+    """Función real cuyo cuerpo es solo ``pass`` (un único operador, sin operandos)."""
     return TestEntityFactory.create_function_from_code(f"def {name}():\n    pass\n", name)
 
 
@@ -290,25 +291,14 @@ def test_func():
         assert result["volume"] > 0.0  # N * log2(vocabulary)
         assert result["difficulty"] > 0.0  # Debe tener alguna dificultad
 
-    def test_function_without_operators_operands(self):
-        """Test función sin operadores ni operandos (cuerpo ``pass``)."""
+    def test_pass_only_function(self):
+        """``pass`` es un operador: η1 = N1 = 1, sin operandos y con volumen 0 (log2 1)."""
         result = self.metric.calculate_function(_empty_function("empty_func"))
 
         assert result is not None
-        # Todos los valores deben ser 0
-        for key in [
-            "eta1",
-            "eta2",
-            "N1",
-            "N2",
-            "vocabulary",
-            "length",
-            "volume",
-            "difficulty",
-            "effort",
-            "time",
-            "bugs",
-        ]:
+        assert result["eta1"] == result["N1"] == 1.0
+        assert result["vocabulary"] == result["length"] == 1.0
+        for key in ["eta2", "N2", "volume", "difficulty", "effort", "time", "bugs"]:
             assert result[key] == 0.0
 
     def test_function_with_only_operators(self):
@@ -654,18 +644,28 @@ class TestHalsteadMetricAdvancedEdgeCases:
             assert result[key] == 0.0
 
     def test_get_aggregated_value_with_various_entity_types(self):
-        """Test get_aggregated_value con diferentes tipos de entidades."""
-        # Test con entidad no soportada
-        unsupported_entity = "invalid_entity_type"
-        aggregated = self.metric.get_aggregated_value(unsupported_entity)
-        assert aggregated == 0.0
+        """Una entidad no soportada viola el contrato de ``calculate``."""
+        with pytest.raises(InvalidEntityError):
+            self.metric.get_aggregated_value("invalid_entity_type")
 
-    def test_calculate_with_invalid_entity_type(self):
-        """Test calculate con tipo de entidad no válido."""
-        invalid_entity = {"type": "unknown"}
+    @pytest.mark.parametrize("invalid_entity", [{"type": "unknown"}, "not_an_entity", 42, None])
+    def test_calculate_with_invalid_entity_type(self, invalid_entity):
+        """``calculate`` sigue el contrato de ``BaseMetric``: rechaza tipos no soportados."""
+        with pytest.raises(InvalidEntityError):
+            self.metric.calculate(invalid_entity)
 
-        result = self.metric.calculate(invalid_entity)
-        assert result is None
+    def test_calculate_rejects_project(self):
+        """Un ``Project`` se calcula con ``calculate_project``, no con ``calculate``."""
+        project = Project(name="p")
+        with pytest.raises(InvalidEntityError):
+            self.metric.calculate(project)
+        assert self.metric.calculate_project(project) is not None
+
+    def test_calculate_dispatches_supported_entities(self):
+        func = _empty_function("f")
+        assert self.metric.calculate(func) == self.metric.calculate_function(func)
+        cls = _class("C", [func])
+        assert self.metric.calculate(cls) == self.metric.calculate_class(cls)
 
     def test_function_without_astroid_node(self):
         """Test función sin nodo AST: no hay código que analizar."""

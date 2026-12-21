@@ -6,6 +6,7 @@ from pypex.metrics._ast_utils import (
     _NESTED_DEF_NODES,
     is_elif_branch,
     iter_function_body,
+    non_overload_methods,
 )
 from pypex.metrics.base import BaseMetric, aggregate_with_keys
 from pypex.parser.code_entities import Class, Function
@@ -22,7 +23,6 @@ _NESTING_NODES = (
     astroid_nodes.AsyncWith,
     astroid_nodes.Try,
     astroid_nodes.TryStar,
-    astroid_nodes.Match,
     astroid_nodes.ListComp,
     astroid_nodes.DictComp,
     astroid_nodes.SetComp,
@@ -44,10 +44,39 @@ def _header_expressions(node: astroid_nodes.NodeNG) -> tuple[astroid_nodes.NodeN
             return (node.test,)
         case astroid_nodes.With():  # incluye AsyncWith
             return tuple(expr for item in node.items for expr in item if expr is not None)
-        case astroid_nodes.Match():
-            return (node.subject,)
         case _:
             return ()
+
+
+def _enqueue_if(
+    node: astroid_nodes.If,
+    current_depth: int,
+    pending: list[tuple[astroid_nodes.NodeNG, int]],
+) -> None:
+    """Encola una cadena ``if/elif/else`` sin anidar los ``elif`` hermanos."""
+    current = node
+    while True:
+        pending.append((current.test, current_depth))
+        pending.extend((stmt, current_depth + 1) for stmt in current.body)
+        if is_elif_branch(current):
+            current = current.orelse[0]
+            continue
+        pending.extend((stmt, current_depth + 1) for stmt in current.orelse)
+        return
+
+
+def _enqueue_match(
+    node: astroid_nodes.Match,
+    current_depth: int,
+    pending: list[tuple[astroid_nodes.NodeNG, int]],
+) -> None:
+    """Encola un bloque ``match/case`` manteniendo patrones y guardas al nivel base."""
+    pending.append((node.subject, current_depth))
+    for case in node.cases:
+        pending.append((case.pattern, current_depth))
+        if case.guard is not None:
+            pending.append((case.guard, current_depth))
+        pending.extend((stmt, current_depth + 1) for stmt in case.body)
 
 
 class NestingDepth(BaseMetric):
@@ -70,7 +99,9 @@ class NestingDepth(BaseMetric):
     - `while` / `for` / `async for`: +1 nivel por cada bucle
     - `try` / `except` / `finally`: +1 nivel para todo el bloque (`except` no añade otro)
     - `with` / `async with`: +1 nivel por cada administrador de contexto
-    - `match` / `case`: +1 nivel para todo el bloque (`case` no añade otro)
+    - `match` / `case`: +1 nivel para el cuerpo de los `case` (`case` no añade otro);
+      el patrón y la guarda `if` de un `case` son su cabecera y quedan al nivel del
+      `match`, como la condición de un `if` / `elif`
     - Comprehensions anidadas: +1 nivel por cada comprensión
 
     Las funciones y clases anidadas no se recorren ni suman a la función contenedora.
@@ -85,11 +116,12 @@ class NestingDepth(BaseMetric):
 
     ## Interpretación de valores:
 
-    - **0-2**: **Excelente** - Código plano y fácil de leer
-    - **3-4**: **Bueno** - Complejidad manejable, estructura clara
-    - **5-6**: **Moderado** - Considerar refactoring para mejorar legibilidad
-    - **7-8**: **Alto** - Código difícil de seguir, refactoring recomendado
-    - **9+**: **Crítico** - Código muy complejo, refactoring urgente
+    Los umbrales son límites estrictos (``valor < umbral``):
+
+    - **0-2** (``< low = 3``): **Baja** - Código plano y fácil de leer
+    - **3-5** (``< medium = 6``): **Media** - Considerar refactoring para mejorar legibilidad
+    - **6-8** (``< high = 9``): **Alta** - Código difícil de seguir, refactoring recomendado
+    - **9+**: **Muy alta** - Código muy complejo, refactoring urgente
 
     ## ¿Cuándo se aplica?
 
@@ -100,22 +132,13 @@ class NestingDepth(BaseMetric):
     - Correlaciona fuertemente con dificultad de mantenimiento
 
     **✅ CLASES**: Aplicación agregada valiosa
-    - Analiza cada método individualmente
-    - Proporciona estadísticas (máximo, promedio) para toda la clase
+    - Analiza cada método individualmente (sin los stubs ``@overload``)
+    - Proporciona estadísticas (máximo, promedio, mínimo) para toda la clase
     - Ayuda a identificar clases con métodos muy complejos
-    - Útil para evaluar la calidad general de la clase
 
-    **✅ MÓDULOS**: Aplicación agregada útil
-    - Analiza todas las funciones y métodos del módulo
-    - Identifica módulos con alta complejidad estructural
-    - Útil para priorizar refactoring a nivel de módulo
-    - Proporciona métricas de calidad del módulo
-
-    **✅ PROYECTOS**: Aplicación agregada para métricas generales
-    - Proporciona estadísticas de complejidad del proyecto completo
-    - Útil para tracking de calidad a lo largo del tiempo
-    - Ayuda a identificar áreas problemáticas del proyecto
-    - Permite comparar complejidad entre proyectos
+    **❌ MÓDULOS Y PROYECTOS**: la métrica no los calcula directamente
+    (``calculate_module`` y ``calculate_project`` devuelven ``None``); los informes los
+    agregan a partir de los valores de sus funciones y métodos.
 
     ## Ejemplo de cálculo:
 
@@ -199,6 +222,8 @@ class NestingDepth(BaseMetric):
         """Calcula la profundidad de anidamiento directamente desde el AST.
 
         Las funciones y clases anidadas no se recorren ni suman a la función contenedora.
+        El recorrido usa una pila explícita para soportar árboles muy profundos sin
+        ``RecursionError``.
 
         Args:
             func_node: Nodo de función (o lambda) de Astroid.
@@ -207,42 +232,35 @@ class NestingDepth(BaseMetric):
             int: Profundidad máxima de anidamiento.
         """
         max_depth = 0
+        pending: list[tuple[astroid_nodes.NodeNG, int]] = [
+            (stmt, 0) for stmt in iter_function_body(func_node)
+        ]
 
-        def calculate_depth(node, current_depth=0):
-            nonlocal max_depth
+        while pending:
+            node, current_depth = pending.pop()
             if isinstance(node, _NESTED_DEF_NODES):
-                return
+                continue
             max_depth = max(max_depth, current_depth)
 
             if isinstance(node, astroid_nodes.If):
-                # La condición está al nivel del if; un elif es una rama hermana, no anidada
-                calculate_depth(node.test, current_depth)
-                for stmt in node.body:
-                    calculate_depth(stmt, current_depth + 1)
-                if is_elif_branch(node):
-                    calculate_depth(node.orelse[0], current_depth)
-                else:
-                    for stmt in node.orelse:
-                        calculate_depth(stmt, current_depth + 1)
-                return
+                _enqueue_if(node, current_depth, pending)
+                continue
 
-            # except y case no añaden un nivel propio: forman parte de su try / match
+            if isinstance(node, astroid_nodes.Match):
+                max_depth = max(max_depth, current_depth + 1)
+                _enqueue_match(node, current_depth, pending)
+                continue
+
             header: tuple[astroid_nodes.NodeNG, ...] = ()
             if isinstance(node, _NESTING_NODES):
-                # La cabecera queda al nivel de la sentencia; el bloque (o, en una
-                # comprensión, sus generadores y filtros) un nivel más adentro
                 header = _header_expressions(node)
-                for expr in header:
-                    calculate_depth(expr, current_depth)
+                pending.extend((expr, current_depth) for expr in header)
                 current_depth += 1
                 max_depth = max(max_depth, current_depth)
 
             for child in node.get_children():
                 if not any(child is expr for expr in header):
-                    calculate_depth(child, current_depth)
-
-        for stmt in iter_function_body(func_node):
-            calculate_depth(stmt)
+                    pending.append((child, current_depth))
 
         return max_depth
 
@@ -251,6 +269,7 @@ class NestingDepth(BaseMetric):
 
         Analiza cada método de la clase individualmente para calcular estadísticas
         útiles de la clase, pero no suma total que no sería comparable con umbrales.
+        Los stubs ``@overload`` no tienen implementación y no se cuentan.
 
         Args:
             cls: Clase a analizar.
@@ -260,7 +279,8 @@ class NestingDepth(BaseMetric):
         """
         logger.debug(f"Calculando profundidad de anidamiento para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "max_depth": 0.0,
                 "avg_depth": 0.0,
@@ -272,7 +292,7 @@ class NestingDepth(BaseMetric):
         depths = []
 
         # Calcular profundidad para cada método
-        for method in cls.methods:
+        for method in methods:
             method_depth = self.calculate_function(method)
             depths.append(method_depth)
 
@@ -281,7 +301,7 @@ class NestingDepth(BaseMetric):
             "max_depth": max(depths),
             "avg_depth": sum(depths) / len(depths),
             "min_depth": min(depths),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "high_nesting_methods": self.count_high_values(depths),
         }
 

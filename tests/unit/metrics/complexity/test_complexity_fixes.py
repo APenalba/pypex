@@ -8,10 +8,7 @@ import pytest
 from pypex.metrics._ast_utils import is_irrefutable_pattern
 from pypex.metrics.complexity.cognitive import CognitiveComplexity
 from pypex.metrics.complexity.cyclomatic import CyclomaticComplexity
-from pypex.metrics.complexity.essential_complexity import (
-    EssentialComplexityMetric,
-    _tail_return_ids,
-)
+from pypex.metrics.complexity.essential_complexity import EssentialComplexityMetric
 from pypex.metrics.complexity.halstead import HalsteadMetric
 from pypex.parser.code_entities import Function
 
@@ -79,8 +76,9 @@ class TestEssentialComplexity:
                     log(x)
             """
         )
-        # El return del try salta el else; el del except es final
-        assert self.metric.calculate_function(func) == 2.0
+        # El cuerpo siempre retorna (el else es inalcanzable): el try es una decisión
+        # entre dos returns, estructurada
+        assert self.metric.calculate_function(func) == 1.0
 
     def test_try_returns_are_not_tail_with_finally(self):
         func = _function(
@@ -94,8 +92,8 @@ class TestEssentialComplexity:
                     cleanup()
             """
         )
-        # Con finally, el último código que se ejecuta es el del finally
-        assert self.metric.calculate_function(func) == 3.0
+        # Cada return pasa por el finally antes de salir: sigue siendo estructurado
+        assert self.metric.calculate_function(func) == 1.0
 
     def test_return_in_finally_is_tail(self):
         func = _function(
@@ -135,14 +133,15 @@ class TestEssentialComplexity:
         )
         assert self.metric.calculate_function(func) == 1.0
 
-    def test_tail_returns_are_collected_once(self):
-        node = astroid.extract_node(
+    def test_early_returns_out_of_loop_are_unstructured(self):
+        func = _function(
             """
             def f(x):
                 if x:
                     return 1
                 for i in x:
-                    return i
+                    if i:
+                        return i
                 with ctx():
                     if x > 1:
                         return 2
@@ -150,9 +149,8 @@ class TestEssentialComplexity:
                         return 3
             """
         )
-        returns = list(node.nodes_of_class(astroid.nodes.Return))
-        tail = _tail_return_ids(node.body)
-        assert [id(r) in tail for r in returns] == [False, False, True, True]
+        # El return dentro del for sale del bucle desde una rama de su cuerpo
+        assert 1.0 < self.metric.calculate_function(func) <= 5.0
 
     def test_nested_definitions_are_ignored(self):
         func = _function(

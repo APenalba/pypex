@@ -73,7 +73,9 @@ def f(items):
     return round(total, 2)
 """
         result = _abc(metric, code)
-        assert _vector(result) == (2.0, 1.0, 3.0)
+        # A: total, item (implícita), += ; C: iteración del for y el > (el if no
+        # se cuenta además de su comparación)
+        assert _vector(result) == (3.0, 1.0, 2.0)
         assert result["magnitude"] == 3.74
 
     def test_magnitude_is_rounded_euclidean_norm(self, metric):
@@ -105,20 +107,42 @@ class TestABCAssignments:
     def test_assignment_operators(self, metric, body, expected):
         assert _abc(metric, f"def f(self, items):\n    {body}\n")["assignments"] == expected
 
-    def test_bindings_that_are_not_assignments(self, metric):
+    def test_implicit_assignments(self, metric):
         code = """
-def f(items):
+def f(items, command):
     for item in items:
         pass
-    with open("x") as handle:
+    with open("x") as handle, lock:
         pass
     try:
         pass
     except ValueError as error:
         pass
+    except TypeError:
+        pass
+    match command:
+        case [first, *rest]:
+            pass
+        case {"k": value, **others}:
+            pass
+        case Point(x=0) as point:
+            pass
+        case _:
+            pass
     import os
 """
-        assert _abc(metric, code)["assignments"] == 0.0
+        # item, handle (lock no tiene as), error, first, rest, value, others, point
+        assert _abc(metric, code)["assignments"] == 8.0
+
+    def test_comprehension_target_is_an_assignment(self, metric):
+        result = _abc(metric, "def f(a):\n    return [x for x in a for y in x]\n")
+        assert result["assignments"] == 2.0
+        assert result["conditions"] == 2.0
+
+    def test_comprehension_matches_equivalent_loop(self, metric):
+        comprehension = _abc(metric, "def f(a):\n    [g(x) for x in a]\n")
+        loop = _abc(metric, "def f(a):\n    for x in a:\n        g(x)\n")
+        assert _vector(comprehension) == _vector(loop) == (1.0, 1.0, 1.0)
 
 
 class TestABCBranches:
@@ -151,12 +175,15 @@ class TestABCConditions:
         [
             ("return a == b", 1.0),
             ("return a < b < c", 2.0),
-            ("return a in b and a is not None", 3.0),
-            ("return a and b and c", 2.0),
-            ("return a or b", 1.0),
-            ("return a if b else c", 1.0),
-            ("return [x for x in a if x if not x]", 2.0),
-            ("return [x for x in a]", 0.0),
+            ("return a in b and a is not None", 2.0),
+            ("return a and b and c", 3.0),
+            ("return a or b", 2.0),
+            ("return a and (b or c)", 3.0),
+            ("return a if b else c", 2.0),
+            ("return a if b > c else c", 2.0),
+            ("return [x for x in a if x if not x]", 3.0),
+            ("return [x for x in a if x > b]", 2.0),
+            ("return [x for x in a]", 1.0),
         ],
     )
     def test_expression_conditions(self, metric, body, expected):
@@ -172,8 +199,23 @@ def f(a):
     else:
         pass
 """
-        # if + elif; else no suma
-        assert _abc(metric, code)["conditions"] == 2.0
+        # a (implícita) + else-if + a (implícita) + else
+        assert _abc(metric, code)["conditions"] == 4.0
+
+    @pytest.mark.parametrize(
+        ("test", "expected"),
+        [
+            ("x > 0", 1.0),
+            ("flag", 1.0),
+            ("not flag", 1.0),
+            ("flag and x > 0", 2.0),
+            ("not (a and b)", 2.0),
+            ("0 < x < 10", 2.0),
+        ],
+    )
+    def test_if_test_is_not_counted_twice(self, metric, test, expected):
+        code = f"def f(x, flag, a, b):\n    if {test}:\n        pass\n"
+        assert _abc(metric, code)["conditions"] == expected
 
     def test_loops(self, metric):
         code = """
@@ -201,7 +243,8 @@ def f():
     finally:
         pass
 """
-        assert _abc(metric, code)["conditions"] == 3.0
+        # try + 2 except + else (finally no decide)
+        assert _abc(metric, code)["conditions"] == 4.0
 
     def test_try_star(self, metric):
         code = """
@@ -224,8 +267,18 @@ def f(command):
         case _:
             pass
 """
-        # match + 3 case + 1 guarda
-        assert _abc(metric, code)["conditions"] == 5.0
+        # "go" (refutable) + [x] (refutable) + guarda x (implícita); case _ siempre
+        # encaja y match no es una condición por sí mismo
+        assert _abc(metric, code)["conditions"] == 3.0
+
+    @pytest.mark.parametrize("pattern", ["_", "x", "(_ as y)", "1 | _"])
+    def test_irrefutable_case_is_not_a_condition(self, metric, pattern):
+        code = f"def f(c):\n    match c:\n        case {pattern}:\n            pass\n"
+        assert _abc(metric, code)["conditions"] == 0.0
+
+    def test_guarded_irrefutable_case_counts_only_its_guard(self, metric):
+        code = "def f(c):\n    match c:\n        case x if x > 0:\n            pass\n"
+        assert _abc(metric, code)["conditions"] == 1.0
 
 
 class TestABCScope:
@@ -245,7 +298,8 @@ def f():
 
     def test_lambda_body_counts(self, metric):
         code = "def f(a):\n    g = lambda x: x > 0 and x < 10\n"
-        assert _vector(_abc(metric, code)) == (1.0, 0.0, 3.0)
+        # Las dos comparaciones; los operandos del and ya son comparaciones
+        assert _vector(_abc(metric, code)) == (1.0, 0.0, 2.0)
 
 
 def _method(code: str, name: str) -> Function:

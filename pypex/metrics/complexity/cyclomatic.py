@@ -6,12 +6,31 @@ from pypex.metrics._ast_utils import (
     _NESTED_DEF_NODES,
     is_irrefutable_pattern,
     iter_function_body,
+    non_overload_methods,
 )
 from pypex.metrics.base import BaseMetric
 from pypex.parser.code_entities import Class, Function
 from pypex.services.logging_service import get_logger
 
 logger = get_logger(__name__)
+
+
+def _case_decisions(case: astroid_nodes.MatchCase) -> int:
+    """Puntos de decisión de un ``case``: su patrón (si es refutable) y su guarda.
+
+    Un patrón refutable es una decisión; cada alternativa adicional de un ``|`` es otra
+    (``case 1 | 2 | 3`` equivale a ``x == 1 or x == 2 or x == 3``: +3), también dentro
+    de patrones compuestos (``case [1 | 2, y]``: +2). Un patrón irrefutable
+    (``case _``, ``case x``, ``case 1 | _``) no decide nada; su guarda sí.
+    """
+    decisions = int(case.guard is not None)
+    if is_irrefutable_pattern(case.pattern):
+        return decisions
+    alternatives = sum(
+        len(match_or.patterns) - 1
+        for match_or in case.pattern.nodes_of_class(astroid_nodes.MatchOr)
+    )
+    return decisions + 1 + alternatives
 
 
 class CyclomaticComplexity(BaseMetric):
@@ -39,11 +58,13 @@ class CyclomaticComplexity(BaseMetric):
     - `if` / `elif`: +1 por cada condición (`else` no suma)
     - `while` / `for` / `async for`: +1 por cada bucle
     - `try` / `except` / `except*`: +1 por cada manejador de excepción
-    - `match` / `case`: +1 por cada `case` refutable y +1 por cada guarda `if`;
-      un `case` irrefutable (`case _`, `case nombre` o `case 1 | _`) sin guarda no suma
+    - `match` / `case`: +1 por cada `case` refutable, +1 por cada alternativa adicional
+      de un patrón `|` (`case 1 | 2 | 3` suma 3) y +1 por cada guarda `if`; un `case`
+      irrefutable (`case _`, `case nombre` o `case 1 | _`) sin guarda no suma
     - Operadores booleanos `and` / `or`: +1 por cada operador adicional
     - Expresiones condicionales (operador ternario): +1
-    - Comprensiones con condiciones: +1 por cada `if` en la comprensión
+    - Comprensiones: +1 por cada cláusula `for` (`[x for x in items]` suma lo mismo que
+      el bucle `for` equivalente) y +1 por cada filtro `if`
 
     Las funciones y clases anidadas no se suman a la función contenedora. Las lambdas
     en línea sí forman parte de la expresión que las contiene.
@@ -57,10 +78,12 @@ class CyclomaticComplexity(BaseMetric):
 
     ## Interpretación de valores:
 
-    - **1-10**: **Baja complejidad** - Código simple y fácil de testear
-    - **11-20**: **Complejidad moderada** - Código manejable, revisar complejidad
-    - **21-50**: **Alta complejidad** - Código difícil de mantener, refactoring recomendado
-    - **50+**: **Complejidad muy alta** - Código crítico, refactoring urgente
+    Los umbrales son límites estrictos (``valor < umbral``):
+
+    - **1-9** (``< low = 10``): **Baja** - Código simple y fácil de testear
+    - **10-19** (``< medium = 20``): **Media** - Código manejable, revisar complejidad
+    - **20-49** (``< high = 50``): **Alta** - Difícil de mantener, refactoring recomendado
+    - **50+**: **Muy alta** - Código crítico, refactoring urgente
 
     ## ¿Cuándo se aplica?
 
@@ -70,19 +93,13 @@ class CyclomaticComplexity(BaseMetric):
     - Útil para determinar el número de casos de prueba necesarios
 
     **✅ CLASES**: Aplicación agregada útil
-    - Calcula la complejidad de cada método individualmente
-    - Proporciona estadísticas agregadas (total, promedio) para la clase
+    - Calcula la complejidad de cada método individualmente (sin los stubs ``@overload``)
+    - Proporciona estadísticas (media, máximo, mínimo) para la clase, no un total
     - Ayuda a identificar clases con lógica muy compleja
 
-    **✅ MÓDULOS**: Aplicación agregada con valor
-    - Suma la complejidad de todas las funciones y métodos del módulo
-    - Útil para identificar módulos que requieren refactoring
-    - Proporciona una visión general de la complejidad del módulo
-
-    **✅ PROYECTOS**: Aplicación agregada para métricas generales
-    - Suma la complejidad total del proyecto
-    - Útil para tracking de métricas a lo largo del tiempo
-    - Ayuda a identificar áreas problemáticas del proyecto
+    **❌ MÓDULOS Y PROYECTOS**: la métrica no los calcula directamente
+    (``calculate_module`` y ``calculate_project`` devuelven ``None``); los informes los
+    agregan a partir de los valores de sus funciones y métodos.
 
     ## Ejemplo de cálculo:
 
@@ -121,14 +138,11 @@ class CyclomaticComplexity(BaseMetric):
 
     NAME = "cyclomatic_complexity"
     DESCRIPTION = "Medida de la complejidad estructural de un programa basada en el número de caminos de ejecución."
-    # Basado en las recomendaciones de McCabe y mejores prácticas de la industria:
-    # - 1-10: Código simple y fácil de testear
-    # - 11-20: Complejidad moderada, revisar si es necesario
-    # - 21+: Alta complejidad, refactoring recomendado
+    # Basado en las recomendaciones de McCabe (límites estrictos, ``valor < umbral``):
     DEFAULT_THRESHOLDS = {
-        "low": 10.0,  # Hasta 10: baja complejidad
-        "medium": 20.0,  # 11-20: complejidad moderada
-        "high": 50.0,  # 21-50: alta complejidad, 50+: muy alta
+        "low": 10.0,  # 1-9: baja complejidad
+        "medium": 20.0,  # 10-19: complejidad moderada
+        "high": 50.0,  # 20-49: alta complejidad, 50+: muy alta
     }
 
     def calculate_function(self, function: Function) -> float:
@@ -188,20 +202,15 @@ class CyclomaticComplexity(BaseMetric):
                 decision_count += 1
 
             elif isinstance(node, astroid_nodes.Comprehension):
-                # Cada filtro if de una comprensión o expresión generadora
-                decision_count += len(node.ifs)
+                # Cada for de una comprensión es un bucle y cada filtro if, una decisión
+                decision_count += 1 + len(node.ifs)
 
             elif isinstance(node, (astroid_nodes.Try, astroid_nodes.TryStar)):
                 # Cada except / except* es un punto de decisión
                 decision_count += len(node.handlers)
 
             elif isinstance(node, astroid_nodes.MatchCase):
-                # Un case irrefutable (case _, case nombre, case 1 | _) no decide nada;
-                # su guarda sí
-                if not is_irrefutable_pattern(node.pattern):
-                    decision_count += 1
-                if node.guard is not None:
-                    decision_count += 1
+                decision_count += _case_decisions(node)
 
             elif isinstance(node, astroid_nodes.BoolOp):
                 # Cada operador and/or adicional crea un camino
@@ -221,6 +230,7 @@ class CyclomaticComplexity(BaseMetric):
 
         Analiza cada método de la clase individualmente para calcular estadísticas
         útiles de la clase, pero no suma total (que no sería comparable con umbrales).
+        Los stubs ``@overload`` no tienen implementación y no se cuentan.
 
         Args:
             cls: Clase a analizar.
@@ -230,7 +240,8 @@ class CyclomaticComplexity(BaseMetric):
         """
         logger.debug(f"Calculando complejidad ciclomática para clase: {cls.name}")
 
-        if not cls.methods:
+        methods = non_overload_methods(cls)
+        if not methods:
             return {
                 "average": 0.0,
                 "max": 0.0,
@@ -242,7 +253,7 @@ class CyclomaticComplexity(BaseMetric):
         method_complexities = []
 
         # Calcular complejidad para cada método
-        for method in cls.methods:
+        for method in methods:
             method_complexity = self.calculate_function(method)
             method_complexities.append(method_complexity)
 
@@ -251,7 +262,7 @@ class CyclomaticComplexity(BaseMetric):
             "average": sum(method_complexities) / len(method_complexities),
             "max": max(method_complexities),
             "min": min(method_complexities),
-            "method_count": float(len(cls.methods)),
+            "method_count": float(len(methods)),
             "high_complexity_methods": self.count_high_values(method_complexities),
         }
 
