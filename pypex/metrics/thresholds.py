@@ -20,10 +20,13 @@ Note:
     puede sobreescribir estos valores por configuración.
 """
 
-import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any
 
+from pypex.services.config_service import threshold_levels_error
 from pypex.services.logging_service import get_logger
 
 logger = get_logger(__name__)
@@ -46,6 +49,23 @@ _THRESHOLD_LEVELS = (
 )
 _THRESHOLD_KEYS = tuple(key for key, _ in _THRESHOLD_LEVELS)
 
+# Umbrales genéricos de una métrica sin umbrales propios. Es la única fuente de estos
+# valores: ``pypex.core._thresholds`` los reutiliza como valores por defecto.
+GENERIC_THRESHOLDS: dict[str, float] = {"low": 5.0, "medium": 10.0, "high": 15.0}
+
+# Métricas opcionales conocidas que no se registran por defecto: (umbrales base, techo
+# opcional al que se acotan los umbrales tras aplicar el perfil o la configuración).
+_OPT_IN_METRIC_THRESHOLDS: dict[str, tuple[dict[str, float], float | None]] = {
+    "maintainability_index": ({"low": 50.0, "medium": 62.0, "high": 80.0}, 100.0),
+}
+
+# Perfiles válidos
+THRESHOLD_PROFILES = ("strict", "normal", "permissive")
+
+# Perfil con el que se resuelven temporalmente los umbrales en el contexto actual (hilo
+# o tarea) sin modificar el perfil activo global (ver ``ThresholdConfig.profile_scope``)
+_PROFILE_OVERRIDE: ContextVar[str | None] = ContextVar("pypex_profile_override", default=None)
+
 
 def level_for_value(value: float, thresholds: dict[str, float]) -> ComplexityLevel:
     """Nivel de complejidad de ``value``: el del primer umbral que no alcanza.
@@ -61,23 +81,6 @@ def level_for_value(value: float, thresholds: dict[str, float]) -> ComplexityLev
         (level for key, level in _THRESHOLD_LEVELS if value < thresholds[key]),
         ComplexityLevel.VERY_HIGH,
     )
-
-
-def _threshold_value_error(key: str, value: Any) -> str | None:
-    """Motivo por el que ``value`` no es un umbral válido para ``key``, o None si lo es."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return f"El umbral '{key}' debe ser numérico, no {type(value).__name__}"
-    return None if math.isfinite(value) else f"El umbral '{key}' debe ser un número finito"
-
-
-def _thresholds_error(thresholds: Any) -> str | None:
-    """Motivo por el que ``thresholds`` no es un dict de umbrales numéricos, o None."""
-    if not isinstance(thresholds, dict):
-        return "Los umbrales deben ser un diccionario"
-    if any(key not in thresholds for key in _THRESHOLD_KEYS):
-        return "El diccionario de umbrales debe contener las claves 'low', 'medium' y 'high'"
-    value_errors = (_threshold_value_error(key, thresholds[key]) for key in _THRESHOLD_KEYS)
-    return next((error for error in value_errors if error is not None), None)
 
 
 class ThresholdConfig:
@@ -134,8 +137,47 @@ class ThresholdConfig:
         """Perfil de umbrales activo (``strict``, ``normal`` o ``permissive``)."""
         return self._active_profile
 
+    @property
+    def effective_profile(self) -> str:
+        """Perfil con el que se resuelven ahora los umbrales sin perfil explícito.
+
+        Es el de ``profile_scope`` si hay uno abierto en este contexto o, si no, el
+        perfil activo.
+        """
+        return _PROFILE_OVERRIDE.get() or self._active_profile
+
+    @contextmanager
+    def profile_scope(self, profile: str | None) -> Iterator[None]:
+        """Resuelve los umbrales con ``profile`` dentro del bloque, sin cambiar el activo.
+
+        El perfil se guarda en una ``ContextVar``: es local al hilo o tarea actual, así
+        que las consultas concurrentes con otros perfiles no se ven afectadas y
+        ``active_profile`` no cambia nunca. Un perfil no válido se trata como
+        ``normal`` (igual que en ``get_thresholds``); con None no se cambia nada.
+        """
+        if profile is None:
+            yield
+            return
+        if profile not in self._profiles:
+            logger.warning(f"Perfil '{profile}' no válido. Usando perfil normal.")
+            profile = "normal"
+        token = _PROFILE_OVERRIDE.set(profile)
+        try:
+            yield
+        finally:
+            _PROFILE_OVERRIDE.reset(token)
+
     def _get_config_service(self):
-        """Obtiene el servicio de configuración de forma lazy."""
+        """Obtiene el servicio de configuración de forma lazy.
+
+        Si el singleton de ``ConfigService`` se ha sustituido (p. ej. en pruebas) se
+        vuelve a obtener, en lugar de seguir usando una instancia antigua.
+        """
+        from pypex.services.config_service import ConfigService
+
+        current = self._config_service
+        if isinstance(current, ConfigService) and current is not ConfigService._instance:
+            self._config_service = None
         if self._config_service is None:
             try:
                 from pypex.services.config_service import get_config
@@ -175,7 +217,13 @@ class ThresholdConfig:
                 thresholds: dict[str, float] = metric.get_default_thresholds()
                 return thresholds
             except Exception as e:
-                logger.warning(f"No se pudo obtener umbrales por defecto para {metric_name}: {e}")
+                if metric_name not in _OPT_IN_METRIC_THRESHOLDS:
+                    logger.warning(
+                        f"No se pudo obtener umbrales por defecto para {metric_name}: {e}"
+                    )
+
+        if metric_name in _OPT_IN_METRIC_THRESHOLDS:
+            return dict(_OPT_IN_METRIC_THRESHOLDS[metric_name][0])
 
         # Fallback a umbrales genéricos
         return self._get_generic_thresholds(metric_name)
@@ -190,7 +238,7 @@ class ThresholdConfig:
             Dict[str, float]: Umbrales genéricos.
         """
         logger.warning(f"Usando umbrales genéricos para métrica desconocida: {metric_name}")
-        return {"low": 5.0, "medium": 10.0, "high": 15.0}
+        return dict(GENERIC_THRESHOLDS)
 
     def _validate_thresholds(self, thresholds: Any) -> dict[str, float]:
         """Valida un diccionario de umbrales y devuelve una copia defensiva.
@@ -206,26 +254,32 @@ class ThresholdConfig:
                 un número finito (los ``bool`` se rechazan) o si no se cumple
                 ``low <= medium <= high``.
         """
-        error = _thresholds_error(thresholds)
+        # Misma validación que la sección ``thresholds`` de los archivos de configuración
+        error = threshold_levels_error(thresholds)
         if error is not None:
             raise ValueError(error)
 
-        validated = {key: float(thresholds[key]) for key in _THRESHOLD_KEYS}
-        if not validated["low"] <= validated["medium"] <= validated["high"]:
-            raise ValueError("Los umbrales deben cumplir low <= medium <= high")
-
-        return validated
+        return {key: float(thresholds[key]) for key in _THRESHOLD_KEYS}
 
     def get_thresholds(self, metric_name: str, profile: str | None = None) -> dict[str, float]:
         """Obtiene los umbrales para una métrica específica.
 
         Args:
             metric_name: Nombre de la métrica.
-            profile: Perfil a usar (None para usar el activo).
+            profile: Perfil a usar (None para usar ``effective_profile``: el de un
+                ``profile_scope`` abierto o, si no hay, el activo). Consultar con un
+                perfil explícito nunca cambia el perfil activo.
 
         Returns:
             Dict[str, float]: Copia con los umbrales (low, medium, high).
         """
+        cap = _OPT_IN_METRIC_THRESHOLDS.get(metric_name, ({}, None))[1]
+
+        def _apply_cap(values: dict[str, float]) -> dict[str, float]:
+            if cap is None:
+                return values
+            return {level: min(cap, value) for level, value in values.items()}
+
         # 1. Intentar obtener desde ConfigService (PRIORIDAD MÁXIMA - NO aplicar perfiles)
         config_service = self._get_config_service()
         if config_service:
@@ -233,7 +287,7 @@ class ThresholdConfig:
             if config_thresholds:
                 try:
                     # Los umbrales personalizados NO se ven afectados por perfiles
-                    return self._validate_thresholds(config_thresholds)
+                    return _apply_cap(self._validate_thresholds(config_thresholds))
                 except ValueError as e:
                     logger.warning(
                         f"Umbrales personalizados no válidos para '{metric_name}': {e}. "
@@ -244,7 +298,7 @@ class ThresholdConfig:
         base_thresholds = self.get_default_thresholds(metric_name)
 
         # 3. Aplicar perfiles SOLO a umbrales por defecto (no personalizados)
-        profile_to_use = profile if profile is not None else self._active_profile
+        profile_to_use = profile if profile is not None else self.effective_profile
 
         # Aplicar modificadores según el perfil especificado
         if profile_to_use != "normal":
@@ -252,11 +306,13 @@ class ThresholdConfig:
                 profile_config = self._profiles[profile_to_use]
                 multiplier = profile_config["multiplier"]
 
-                return {level: value * multiplier for level, value in base_thresholds.items()}
+                return _apply_cap(
+                    {level: value * multiplier for level, value in base_thresholds.items()}
+                )
             else:
                 logger.warning(f"Perfil '{profile_to_use}' no válido. Usando perfil normal.")
 
-        return dict(base_thresholds)
+        return _apply_cap(dict(base_thresholds))
 
     def set_thresholds(self, metric_name: str, thresholds: dict[str, float]) -> None:
         """Establece umbrales personalizados para una métrica en ConfigService.
@@ -283,12 +339,12 @@ class ThresholdConfig:
         """Obtiene el multiplicador de umbrales del perfil indicado (o el activo).
 
         Args:
-            profile: Perfil a consultar (None para usar el activo).
+            profile: Perfil a consultar (None para usar ``effective_profile``).
 
         Returns:
             float: Multiplicador del perfil; 1.0 si el perfil no es válido.
         """
-        profile_name = profile if profile is not None else self._active_profile
+        profile_name = profile if profile is not None else self.effective_profile
         return float(self._profiles.get(profile_name, {"multiplier": 1.0})["multiplier"])
 
     def set_active_profile(self, profile_name: str) -> None:
@@ -306,7 +362,21 @@ class ThresholdConfig:
             )
 
         self._active_profile = profile_name
+        self._sync_config_profile(profile_name)
         logger.debug(f"Perfil de umbrales cambiado a '{profile_name}'")
+
+    def _sync_config_profile(self, profile_name: str) -> None:
+        """Refleja el perfil activo en ``thresholds_profile`` de ConfigService.
+
+        Así la configuración y ``active_profile`` nunca discrepan (los reportes leen
+        el perfil de cualquiera de los dos).
+        """
+        config_service = self._get_config_service()
+        try:
+            if config_service and config_service.get("thresholds_profile") != profile_name:
+                config_service.set("thresholds_profile", profile_name)
+        except Exception as e:  # pragma: no cover - servicio sustituido en pruebas
+            logger.debug(f"No se pudo sincronizar thresholds_profile: {e}")
 
     def interpret_value(self, metric_name: str, value: float) -> ComplexityLevel:
         """Interpreta un valor según los umbrales de una métrica.
@@ -322,7 +392,7 @@ class ThresholdConfig:
 
 
 # Singleton para acceso global
-_config_instance = None
+_config_instance: ThresholdConfig | None = None
 
 
 def get_threshold_config() -> ThresholdConfig:
@@ -335,3 +405,15 @@ def get_threshold_config() -> ThresholdConfig:
     if _config_instance is None:
         _config_instance = ThresholdConfig()
     return _config_instance
+
+
+def reset_threshold_config() -> None:
+    """Restablece el perfil activo a ``normal`` y olvida los servicios en caché.
+
+    Lo usa la CLI entre invocaciones en un mismo proceso para que el perfil de una
+    ejecución no se filtre a la siguiente.
+    """
+    config = get_threshold_config()
+    config._active_profile = "normal"
+    config._config_service = None
+    config._metric_registry = None
