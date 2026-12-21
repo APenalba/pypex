@@ -376,6 +376,7 @@ def test_scripts_syntax_is_valid():
         ["node", "--check", str(STATIC_DIR / "scripts.js")],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
 
@@ -540,6 +541,7 @@ def _run_scripts(tmp_path, **scenario):
         ["node", str(harness), str(STATIC_DIR / "scripts.js"), json.dumps(scenario)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
         timeout=30,
     )
@@ -809,6 +811,7 @@ def _run_ux_scripts(tmp_path):
         ["node", str(harness), str(STATIC_DIR / "scripts.js")],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
         timeout=30,
     )

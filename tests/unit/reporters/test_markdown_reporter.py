@@ -231,7 +231,7 @@ class TestDetails:
         assert "pkg/clean.py" not in table
 
     def test_every_table_row_has_the_same_number_of_cells(self, project):
-        project.files["pkg/service.py"].entities[1].name = "a|b"
+        project.files[str(Path("pkg/service.py"))].entities[1].name = "a|b"
         md = _markdown(project)
 
         for block in md.split("\n\n"):

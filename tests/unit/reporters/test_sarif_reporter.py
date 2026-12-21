@@ -516,7 +516,9 @@ class TestRegistrationAndOutput:
     def test_root_base_path_produces_valid_file_uri(self):
         sarif = SARIFReporter(base_path=Path("/")).build_sarif(_project())
 
-        assert sarif["runs"][0]["originalUriBaseIds"]["%SRCROOT%"]["uri"] == "file:///"
+        uri = sarif["runs"][0]["originalUriBaseIds"]["%SRCROOT%"]["uri"]
+        assert uri == Path("/").resolve().as_uri()
+        assert uri.startswith("file:///") and uri.endswith("/")
 
 
 @pytest.mark.parametrize(

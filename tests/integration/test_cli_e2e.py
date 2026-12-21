@@ -111,7 +111,9 @@ def partial_project(project: Path) -> Path:
 @pytest.fixture
 def html_special_project(tmp_path: Path) -> Path:
     root = tmp_path / "html_project"
-    special_package = root / "pkg_<img>"
+    # Windows prohíbe '<' y '>' en nombres de directorio; allí usamos '&' y comilla simple
+    pkg_name = "pkg_&'quote'" if sys.platform == "win32" else "pkg_<img>"
+    special_package = root / pkg_name
     special_package.mkdir(parents=True)
     (special_package / "danger.py").write_text(
         "def safe_name():\n    return '<tag>'\n", encoding="utf-8"
@@ -192,8 +194,12 @@ def test_html_report_is_self_contained_documented_and_escaped(
     assert 'id="methodology"' in html
     assert "design_complexity" in html and "Diseño" in html
     assert html.count('id="metric-') == 18
-    assert "pkg_&lt;img&gt;" in html
-    assert "pkg_<img>" not in html
+    if sys.platform == "win32":
+        assert "pkg_&amp;&#x27;quote&#x27;" in html
+        assert "pkg_&'quote'" not in html
+    else:
+        assert "pkg_&lt;img&gt;" in html
+        assert "pkg_<img>" not in html
 
 
 def test_sarif_report_is_valid_and_points_to_sources(project: Path, tmp_path: Path) -> None:
@@ -497,6 +503,8 @@ def test_real_python_module_subprocess_runs_cli(project: Path) -> None:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "Calidad" in completed.stdout
@@ -655,6 +663,8 @@ def run_module(*args: str, cwd: Path | None = None) -> subprocess.CompletedProce
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=cwd,
     )
 

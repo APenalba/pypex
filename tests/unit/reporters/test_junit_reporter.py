@@ -167,7 +167,7 @@ class TestDocumentStructure:
         assert _case(root, "outer.inner").find("failure") is not None
 
     def test_suite_counters_and_time(self, leveled_project):
-        leveled_project.files["pkg/mod.py"].analysis_time_ms = 250.0
+        leveled_project.files[str(Path("pkg/mod.py"))].analysis_time_ms = 250.0
         suite = _parse(leveled_project).find("testsuite")
         assert suite is not None
 

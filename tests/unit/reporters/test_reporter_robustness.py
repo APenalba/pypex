@@ -198,7 +198,7 @@ class TestStrictJSON:
         JSONReporter(output).generate_report(_weird_project(), detail_level="detailed")
 
         data = _strict_loads(output.read_text(encoding="utf-8"))
-        module = data["files"]["pkg/weird.py"]["module_metrics"]["metrics"]
+        module = data["files"][str(Path("pkg/weird.py"))]["module_metrics"]["metrics"]
         assert module["cyclomatic_complexity"] is None
         assert module["lines_of_code"] == {"total_sloc": None, "total_loc": None}
         assert module["fan_in_out"] == {"fan_out": None}
@@ -227,7 +227,7 @@ class TestStrictJSON:
 
         assert _strict_loads(text) == {
             "v": None,
-            "p": "a/b.py",
+            "p": str(Path("a/b.py")),
             "s": [None],
             "o": {"score": None, "path": "x.py"},
         }
@@ -378,7 +378,7 @@ class TestConsoleGuards:
         assert "noop (CC: 0)" in output.getvalue()
 
     def test_file_issues_ignore_non_finite_values(self):
-        assert analyze_file_issues(_weird_project().files["pkg/weird.py"]) == []
+        assert analyze_file_issues(_weird_project().files[str(Path("pkg/weird.py"))]) == []
 
 
 class TestEmptyProjectConsole:

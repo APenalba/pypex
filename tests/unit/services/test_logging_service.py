@@ -49,6 +49,8 @@ def test_cli_log_messages_are_not_duplicated():
         [sys.executable, "-m", "pypex", "--verbose", "thresholds", "--help"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
 

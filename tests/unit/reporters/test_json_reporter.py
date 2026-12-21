@@ -203,7 +203,9 @@ class TestJSONReporterBehavior:
             reporter = JSONReporter(tmp_path / f"{level}.json")
             reporter.generate_report(results, detail_level=level)
             assert (
-                json.loads((tmp_path / f"{level}.json").read_text())["pypex_report"]["level"]
+                json.loads((tmp_path / f"{level}.json").read_text(encoding="utf-8"))[
+                    "pypex_report"
+                ]["level"]
                 == level
             )
         with pytest.raises(ValueError, match="Nivel de detalle no válido"):
@@ -224,7 +226,7 @@ class TestJSONReporterBehavior:
         target = tmp_path / "missing" / "nested" / "summary.json"
         summary = reporter.generate_summary(results, target)
         assert calls == 1
-        assert json.loads(target.read_text()) == summary
+        assert json.loads(target.read_text(encoding="utf-8")) == summary
 
     def test_full_config_serializes_get_all_without_private_fields(self, monkeypatch):
         class Config:
@@ -477,7 +479,7 @@ class TestJSONReporterBehavior:
         assert patterns["god_classes"] == [
             {
                 "name": "DictGodClass",
-                "file": "pkg/god.py",
+                "file": str(Path("pkg/god.py")),
                 "lcom4": 6.0,
                 "cyclomatic_complexity": 25.0,
                 "lines_of_code": 1200.0,

@@ -736,7 +736,7 @@ class TestFanInOutCallGraph:
     def test_module_without_path_uses_name_and_path_is_used_when_present(self):
         mod = Module(name="m", path=Path("/x/m.py"), functions=[Function(name="f")])
         graph = self.metric._build_call_graph_for_modules([mod])
-        assert list(graph) == ["/x/m.py::f"]
+        assert list(graph) == [f"{Path('/x/m.py')}::f"]
 
     def test_inner_class_methods_are_indexed(self):
         inner = Class(name="Inner", methods=[Function(name="m")])
