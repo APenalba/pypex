@@ -350,36 +350,23 @@ class TestFileProcessor:
         assert isinstance(result, str)
         assert len(result) > 0
 
-    @patch("builtins.open")
-    def test_read_file_unicode_decode_error_fallback_failure(self, mock_open_func, tmp_path):
-        """Test read_file cuando tanto UTF-8 como latin-1 fallan."""
-        processor = FileProcessor()
-
+    def test_read_file_latin1_fallback_keeps_every_byte(self, tmp_path):
+        """Sin cookie y con bytes que no son UTF-8, latin-1 decodifica todo el archivo."""
         test_file = tmp_path / "test.py"
-        test_file.write_text("dummy")  # Crear archivo real para que exists() pase
+        test_file.write_bytes(b"x = '\xe9\xff'\n")
 
-        # Configurar mock para que UTF-8 falle con UnicodeDecodeError
-        # y latin-1 falle con otra excepción
-        mock_open_func.side_effect = [
-            UnicodeDecodeError("utf-8", b"", 0, 1, "invalid start byte"),
-            Exception("Encoding error"),
-        ]
+        assert FileProcessor().read_file(test_file) == "x = '\u00e9\u00ff'\n"
 
-        with pytest.raises(ValueError, match="No se puede leer el archivo"):
-            processor.read_file(test_file)
-
-    @patch("builtins.open")
-    def test_read_file_general_exception(self, mock_open_func, tmp_path):
-        """Test read_file con excepción general."""
-        processor = FileProcessor()
-
+    def test_read_file_general_exception(self, tmp_path):
+        """Un error de E/S al leer se convierte en ``ValueError``."""
         test_file = tmp_path / "test.py"
-        test_file.write_text("dummy")  # Crear archivo real
+        test_file.write_text("dummy")
 
-        mock_open_func.side_effect = OSError("Disk error")
-
-        with pytest.raises(ValueError, match="Error al leer el archivo"):
-            processor.read_file(test_file)
+        with (
+            patch("pathlib.Path.read_bytes", side_effect=OSError("Disk error")),
+            pytest.raises(ValueError, match="Error al leer el archivo"),
+        ):
+            FileProcessor().read_file(test_file)
 
     def test_process_file_success(self, tmp_path):
         """Test process_file con archivo válido."""
@@ -824,3 +811,27 @@ class TestBrokenSymlinks:
         files = FileProcessor(ignore_patterns=["target/"]).find_python_files(tmp_path)
 
         assert files == [tmp_path / "link.py"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="los enlaces simbólicos requieren privilegios")
+    def test_internal_duplicate_symlink_is_deduplicated_in_favor_of_real_file(self, tmp_path):
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "real.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        (pkg / "alias.py").symlink_to(pkg / "real.py")
+
+        files = FileProcessor(ignore_patterns=[]).find_python_files(tmp_path)
+
+        assert files == [pkg / "__init__.py", pkg / "real.py"]
+
+    def test_oversized_python_file_logs_warning_when_skipped(self, tmp_path, caplog):
+        import logging
+
+        big = tmp_path / "big.py"
+        big.write_text("x = 1\n" * 500, encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING, logger="pypex.core.file_processor"):
+            files = FileProcessor(ignore_patterns=[], max_file_size=100).find_python_files(tmp_path)
+
+        assert files == []
+        assert "max-file-size" in caplog.text and "big.py" in caplog.text

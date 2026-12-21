@@ -13,28 +13,21 @@ Note:
     directorios situados por encima de la raíz nunca provocan exclusiones.
 """
 
+import io
 import os
 import re
+import tokenize
 from pathlib import Path
 from re import Pattern
 from typing import Any
 
 from pypex.core.interfaces import IFileProcessor, ParsingError
+from pypex.services.config_service import DEFAULT_IGNORE_PATTERNS
 from pypex.services.logging_service import get_logger
 
-logger = get_logger(__name__)
+__all__ = ["DEFAULT_IGNORE_PATTERNS", "FileProcessor", "glob_to_regex"]
 
-DEFAULT_IGNORE_PATTERNS = [
-    "**/__pycache__/**",
-    "**/.git/**",
-    "**/.venv/**",
-    "**/venv/**",
-    "**/.tox/**",
-    "**/.mypy_cache/**",
-    "**/.pytest_cache/**",
-    "**/node_modules/**",
-    "**/.ipynb_checkpoints/**",
-]
+logger = get_logger(__name__)
 
 
 def _translate_bracket(pattern: str, start: int) -> tuple[str, int] | None:
@@ -65,7 +58,9 @@ def _translate_bracket(pattern: str, start: int) -> tuple[str, int] | None:
     raw = pattern[content_start:i]
     if not raw:
         return None
-    escaped = raw.replace("\\", "\\\\").replace("[", "\\[").replace("^", "\\^")
+    # ``]`` solo puede aparecer al principio de la clase (literal): se escapa siempre,
+    # igual que ``\``, ``[`` y ``^``, para que no cierre la clase en la regex
+    escaped = raw.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("^", "\\^")
     prefix = "[^/" if negated else "["
     return f"{prefix}{escaped}]", i + 1
 
@@ -138,7 +133,21 @@ def _normalize_glob(pattern: str) -> tuple[str, bool, bool]:
     dir_only = normalized.endswith("/")
     normalized = normalized.rstrip("/")
     anchored = normalized.startswith("/")
-    return normalized.lstrip("/"), dir_only, anchored
+    return _collapse_globstars(normalized.lstrip("/")), dir_only, anchored
+
+
+def _collapse_globstars(pattern: str) -> str:
+    """Une los segmentos ``**`` consecutivos (``a/**/**/b`` -> ``a/**/b``).
+
+    Varios ``**`` seguidos equivalen a uno solo (cero o más directorios); sin unirlos,
+    cada uno exigiría al menos un separador y ``a/**/**/b`` no coincidiría con ``a/b``.
+    """
+    segments: list[str] = []
+    for segment in pattern.split("/"):
+        if segment == "**" and segments and segments[-1] == "**":
+            continue
+        segments.append(segment)
+    return "/".join(segments)
 
 
 def glob_to_regex(pattern: str) -> str | None:
@@ -188,25 +197,52 @@ def _ensure_existing_file(path: Path, file_path: str | Path) -> None:
         raise FileNotFoundError(f"El archivo {file_path} no existe")
 
 
-def _read_text(path: Path, encoding: str) -> str:
-    """Lee el archivo completo con ``encoding``."""
-    with open(path, encoding=encoding) as f:
-        content = f.read()
-    logger.debug(f"Archivo leído con {encoding}: {len(content)} caracteres")
-    return content
+def _normalize_newlines(content: str) -> str:
+    """Convierte ``\\r\\n`` y ``\\r`` en ``\\n`` (como el modo texto de ``open``)."""
+    return content.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _read_latin1(path: Path, file_path: str | Path) -> str:
-    """Relee con latin-1 un archivo que no es UTF-8 válido.
+def count_text_lines(content: str) -> int:
+    """Líneas de ``content`` separadas solo por ``\\n`` (como al iterar el archivo).
 
-    Raises:
-        ValueError: Si tampoco se puede leer con latin-1.
+    ``str.splitlines()`` también corta en ``\\f``, ``\\x1c``, ``\\u2028``..., que no son
+    saltos de línea para Python ni para los números de línea de astroid.
+    """
+    normalized = _normalize_newlines(content)
+    if not normalized:
+        return 0
+    return normalized.count("\n") + (0 if normalized.endswith("\n") else 1)
+
+
+def _detect_encoding(data: bytes) -> str:
+    """Codificación del código: BOM UTF-8 (``utf-8-sig``) o cookie PEP 263, o UTF-8.
+
+    Una cookie inválida (codificación desconocida o en conflicto con el BOM) se ignora
+    y se usa UTF-8.
     """
     try:
-        return _read_text(path, "latin-1")
-    except Exception as e:
-        logger.error(f"No se puede leer el archivo {file_path} con ninguna codificación: {e}")
-        raise ValueError(f"No se puede leer el archivo {file_path}: {e}") from e
+        encoding, _lines = tokenize.detect_encoding(io.BytesIO(data).readline)
+    except (SyntaxError, LookupError):
+        encoding = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+    return encoding
+
+
+def _decode_source(data: bytes, path: Path) -> str:
+    """Texto del archivo según su codificación (``_detect_encoding``), sin BOM.
+
+    Si no se puede decodificar se recurre a latin-1 (siempre decodifica), quitando
+    también un posible BOM UTF-8. Los saltos de línea se normalizan a ``\\n``.
+    """
+    encoding = _detect_encoding(data)
+    try:
+        content = data.decode(encoding)
+    except (UnicodeDecodeError, LookupError) as e:
+        logger.warning(f"Error de codificación {encoding} en {path}: {e}. Intentando con latin-1")
+        content = data.removeprefix(b"\xef\xbb\xbf").decode("latin-1")
+        encoding = "latin-1"
+    content = _normalize_newlines(content.removeprefix("\ufeff"))
+    logger.debug(f"Archivo leído con {encoding}: {len(content)} caracteres")
+    return content
 
 
 class FileProcessor(IFileProcessor):
@@ -327,7 +363,13 @@ class FileProcessor(IFileProcessor):
         # Límite de tamaño (solo archivos)
         if path_obj.is_file():
             try:
-                if path_obj.stat().st_size > self.max_file_size:
+                size = path_obj.stat().st_size
+                if size > self.max_file_size:
+                    if path_obj.suffix == ".py":
+                        logger.warning(
+                            f"Omitiendo {path_obj}: tamaño ({size} bytes) supera el límite "
+                            f"de --max-file-size ({self.max_file_size} bytes)"
+                        )
                     return True
             except OSError:
                 pass
@@ -398,13 +440,44 @@ class FileProcessor(IFileProcessor):
         python_files: list[Path] = []
         for root, dirs, files in os.walk(scan_root):
             current_root = Path(root)
-            # Filtrar en sitio para que os.walk no descienda a los directorios ignorados
-            dirs[:] = self._kept_directories(current_root, dirs, scan_root)
-            python_files.extend(self._python_files_in(current_root, files, scan_root))
+            # Filtrar en sitio para que os.walk no descienda a los directorios ignorados.
+            # El orden de os.walk depende del sistema de archivos: se ordena para que la
+            # lista de archivos (y con ella resultados, caché y reportes) sea determinista
+            dirs[:] = sorted(self._kept_directories(current_root, dirs, scan_root))
+            python_files.extend(self._python_files_in(current_root, sorted(files), scan_root))
+        python_files = self._deduplicate_symlinks(python_files)
         logger.info(
             f"Búsqueda completada: {len(python_files)} archivos Python encontrados en total"
         )
         return python_files
+
+    @staticmethod
+    def _deduplicate_symlinks(python_files: list[Path]) -> list[Path]:
+        """Evita analizar dos veces el mismo archivo físico cuando hay enlaces simbólicos.
+
+        Si un enlace simbólico apunta a un archivo real que ya está en ``python_files``,
+        se conserva el archivo real y se omite el enlace. Si solo existen enlaces
+        (p. ej. porque el destino está fuera del proyecto o en un directorio ignorado),
+        se conserva el primero por orden léxico.
+        """
+        if not any(path.is_symlink() for path in python_files):
+            return python_files
+        real_targets = {path.resolve() for path in python_files if not path.is_symlink()}
+        seen_symlink_targets: set[Path] = set()
+        kept: list[Path] = []
+        for path in python_files:
+            if not path.is_symlink():
+                kept.append(path)
+                continue
+            target = path.resolve()
+            if target in real_targets or target in seen_symlink_targets:
+                logger.debug(
+                    f"Omitiendo enlace simbólico duplicado {path} (ya cubierto por {target})"
+                )
+                continue
+            seen_symlink_targets.add(target)
+            kept.append(path)
+        return kept
 
     def _kept_directories(self, current_root: Path, dirs: list[str], scan_root: Path) -> list[str]:
         """Subdirectorios de ``current_root`` que no se ignoran."""
@@ -431,7 +504,13 @@ class FileProcessor(IFileProcessor):
         return found
 
     def read_file(self, file_path: str | Path) -> str:
-        """Lee el contenido de un archivo.
+        """Lee el contenido de un archivo de código Python.
+
+        Respeta la codificación del código como el intérprete: un BOM UTF-8 se elimina
+        (``utf-8-sig``; si quedara, ``\\ufeff`` provocaría un ``SyntaxError`` al parsear) y
+        una cookie PEP 263 (``# -*- coding: latin-1 -*-``) fija la codificación. Si el
+        contenido no se puede decodificar se recurre a latin-1. Los saltos de línea se
+        normalizan a ``\\n``.
 
         Args:
             file_path: Ruta al archivo.
@@ -441,19 +520,18 @@ class FileProcessor(IFileProcessor):
 
         Raises:
             FileNotFoundError: Si el archivo no existe.
+            ValueError: Si el archivo no se puede leer.
         """
         path = Path(file_path)
         logger.debug(f"Leyendo archivo: {path}")
         _ensure_existing_file(path, file_path)
 
         try:
-            return _read_text(path, "utf-8")
-        except UnicodeDecodeError as e:
-            logger.warning(f"Error de codificación UTF-8 en {path}: {e}. Intentando con latin-1")
-            return _read_latin1(path, file_path)
+            data = path.read_bytes()
         except Exception as e:
             logger.error(f"Error inesperado leyendo {file_path}: {e}")
             raise ValueError(f"Error al leer el archivo {file_path}: {e}") from e
+        return _decode_source(data, path)
 
     def process_file(self, file_path: str | Path) -> dict[str, Any]:
         """Procesa un archivo Python y extrae su información estructural.
@@ -479,7 +557,7 @@ class FileProcessor(IFileProcessor):
                 "path": str(path),
                 "name": path.name,
                 "size": path.stat().st_size,
-                "lines": len(content.splitlines()),
+                "lines": count_text_lines(content),
                 "content": content,
             }
         except Exception as e:
