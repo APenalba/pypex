@@ -679,3 +679,127 @@ class TestAggregationHelpers:
     )
     def test_entity_type_of(self, entity, expected):
         assert entity_type_of(entity) == expected
+
+
+class TestCalculateContract:
+    """``calculate`` rechaza con ``InvalidEntityError`` lo que no es una entidad soportada."""
+
+    @pytest.mark.parametrize("entity", ["not_an_entity", 42, None, {"type": "function"}])
+    def test_base_metric_rejects_non_entities(self, entity):
+        with pytest.raises(InvalidEntityError):
+            MockMetric().calculate(entity)
+
+    def test_base_metric_rejects_project(self):
+        with pytest.raises(InvalidEntityError, match="calculate_project"):
+            MockMetric().calculate(Project(name="p"))
+
+    @pytest.mark.parametrize("entity", ["not_an_entity", 42, None, Project(name="p")])
+    def test_halstead_follows_the_same_contract(self, entity):
+        from pypex.metrics.complexity.halstead import HalsteadMetric
+
+        with pytest.raises(InvalidEntityError):
+            HalsteadMetric().calculate(entity)
+
+    def test_halstead_does_not_override_calculate(self):
+        from pypex.metrics.complexity.halstead import HalsteadMetric
+
+        assert HalsteadMetric.calculate is BaseMetric.calculate
+
+
+def _decorated(name: str, *decorators: tuple[str, str | None]) -> Function:
+    from pypex.parser.code_entities import DecoratorEntity
+
+    return Function(
+        name=name,
+        decorators=[DecoratorEntity(name=n, qualified_name=q) for n, q in decorators],
+    )
+
+
+class TestAstUtilsHelpers:
+    """Helpers compartidos de ``pypex.metrics._ast_utils``."""
+
+    @staticmethod
+    def _module() -> Module:
+        inner_fn = Function(name="inner_fn")
+        nested_cls_method = Function(name="nested_cls_method")
+        nested_cls = Class(name="NestedInFunction", methods=[nested_cls_method])
+        outer = Function(name="outer", nested_functions=[inner_fn], inner_classes=[nested_cls])
+        method_helper = Function(name="method_helper")
+        method = Function(name="method", nested_functions=[method_helper])
+        deep_method = Function(name="deep_method")
+        deep_cls = Class(name="Deep", methods=[deep_method])
+        inner_method = Function(name="inner_method")
+        inner_cls = Class(name="Inner", methods=[inner_method], inner_classes=[deep_cls])
+        local_cls = Class(name="LocalInMethod")
+        method.inner_classes = [local_cls]
+        cls = Class(name="Outer", methods=[method], inner_classes=[inner_cls])
+        return Module(name="m", functions=[outer], classes=[cls])
+
+    def test_iter_module_functions_is_recursive_and_ordered(self):
+        from pypex.metrics._ast_utils import iter_module_functions
+
+        names = [f.name for f in iter_module_functions(self._module())]
+        assert names == [
+            "outer",
+            "inner_fn",
+            "nested_cls_method",
+            "method",
+            "method_helper",
+            "inner_method",
+            "deep_method",
+        ]
+
+    def test_iter_module_classes_includes_classes_defined_anywhere(self):
+        from pypex.metrics._ast_utils import iter_module_classes
+
+        names = [c.name for c in iter_module_classes(self._module())]
+        assert names == ["NestedInFunction", "Outer", "LocalInMethod", "Inner", "Deep"]
+
+    @pytest.mark.parametrize(
+        ("decorators", "expected"),
+        [
+            ((("overload", "typing.overload"),), True),
+            ((("overload", None),), True),
+            ((("typing.overload", None),), True),
+            ((("t.overload", "typing_extensions.overload"),), True),
+            ((("staticmethod", None),), False),
+            ((("overloaded", None),), False),
+            ((), False),
+        ],
+    )
+    def test_is_overload_function(self, decorators, expected):
+        from pypex.metrics._ast_utils import is_overload_function
+
+        assert is_overload_function(_decorated("f", *decorators)) is expected
+
+    def test_non_overload_methods_keeps_implementation_order(self):
+        from pypex.metrics._ast_utils import non_overload_methods
+
+        stub_a = _decorated("parse", ("overload", "typing.overload"))
+        stub_b = _decorated("parse", ("overload", "typing.overload"))
+        impl = Function(name="parse")
+        other = _decorated("other", ("property", None))
+        cls = Class(name="C", methods=[stub_a, stub_b, impl, other])
+        assert non_overload_methods(cls) == [impl, other]
+
+    @pytest.mark.parametrize(
+        ("bases", "abstract", "expected"),
+        [
+            (["typing.Protocol"], False, True),
+            (["Protocol"], False, True),
+            (["Protocol[T]"], False, True),
+            (["typing_extensions.Protocol"], False, True),
+            (["typing.Protocol[T]"], False, True),
+            (["asyncio.Protocol"], False, False),
+            (["asyncio.protocols.Protocol"], False, False),
+            (["mylib.Protocol"], False, False),
+            (["Base"], False, False),
+            ([], True, True),
+            ([], False, False),
+        ],
+    )
+    def test_is_interface_class(self, bases, abstract, expected):
+        from pypex.metrics._ast_utils import is_interface_class
+
+        cls = Class(name="C", base_classes=bases, is_abstract_class=abstract)
+        assert is_interface_class(cls) is expected

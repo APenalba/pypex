@@ -219,9 +219,12 @@ class MetricsRegistry:
 
 
 def _is_concrete_metric_class(obj: object, module_name: str) -> bool:
-    """Indica si ``obj`` es una métrica instanciable definida en ``module_name``."""
+    """Indica si ``obj`` es una métrica instanciable y registrable por defecto en ``module_name``."""
     return (
-        _is_metric_subclass(obj) and obj.__module__ == module_name and not inspect.isabstract(obj)
+        _is_metric_subclass(obj)
+        and obj.__module__ == module_name
+        and not inspect.isabstract(obj)
+        and bool(getattr(obj, "REGISTER_BY_DEFAULT", True))
     )
 
 

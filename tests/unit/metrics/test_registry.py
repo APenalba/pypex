@@ -167,6 +167,48 @@ def metrics_package(tmp_path, monkeypatch):
         del sys.modules[name]
 
 
+class TestDiscoverOptOut:
+    def test_skips_classes_with_register_by_default_false(
+        self, empty_registry, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "optout_metrics_pkg"
+        root.mkdir()
+        (root / "__init__.py").write_text("")
+        (root / "metrics.py").write_text(
+            METRIC_TEMPLATE.format(cls="KeptMetric", name="kept_metric")
+            + "\n\nclass OptOutMetric(BaseMetric):\n"
+            "    REGISTER_BY_DEFAULT = False\n\n"
+            "    def __init__(self):\n"
+            '        super().__init__("opt_out_metric", "no se descubre")\n'
+            "\n\nclass ReenabledMetric(OptOutMetric):\n"
+            "    REGISTER_BY_DEFAULT = True\n\n"
+            "    def __init__(self):\n"
+            '        BaseMetric.__init__(self, "reenabled_metric", "se descubre")\n'
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        try:
+            empty_registry.discover_metrics("optout_metrics_pkg")
+        finally:
+            for name in [m for m in sys.modules if m.startswith("optout_metrics_pkg")]:
+                del sys.modules[name]
+
+        assert sorted(empty_registry.get_available_metrics()) == [
+            "kept_metric",
+            "reenabled_metric",
+        ]
+
+    def test_opted_out_metric_can_still_be_registered_explicitly(self, empty_registry):
+        class ManualMetric(BaseMetric):
+            REGISTER_BY_DEFAULT = False
+
+            def __init__(self):
+                super().__init__("manual_metric", "solo manual")
+
+        empty_registry.register_metric(ManualMetric())
+
+        assert empty_registry.get_available_metrics() == ["manual_metric"]
+
+
 class TestDiscoverMetricsErrors:
     def test_registers_valid_metrics_and_survives_broken_modules(
         self, empty_registry, metrics_package, caplog

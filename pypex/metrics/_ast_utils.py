@@ -83,14 +83,71 @@ def walk_function_body(func_node: astroid_nodes.NodeNG) -> Iterator[astroid_node
         pending.extend(node.get_children())
 
 
-def iter_module_functions(module: Module) -> Iterator[Function]:
-    """Funciones de un módulo y después los métodos de sus clases, en orden de definición.
+def _iter_function_tree(func: Function) -> Iterator[Function]:
+    """Recorre una función, sus funciones anidadas y los métodos de sus clases internas."""
+    yield func
+    for nested in func.nested_functions:
+        yield from _iter_function_tree(nested)
+    for inner_cls in func.inner_classes:
+        yield from _iter_class_functions(inner_cls)
 
-    No incluye los métodos de clases anidadas.
-    """
-    yield from module.functions
+
+def _iter_class_functions(cls: Class) -> Iterator[Function]:
+    """Recorre los métodos de una clase, sus funciones anidadas y sus clases internas."""
+    for method in cls.methods:
+        yield from _iter_function_tree(method)
+    for inner_cls in cls.inner_classes:
+        yield from _iter_class_functions(inner_cls)
+
+
+def _iter_class_tree(cls: Class) -> Iterator[Class]:
+    """Recorre una clase, las clases internas definidas en sus métodos y ``inner_classes``."""
+    yield cls
+    for method in cls.methods:
+        yield from _iter_function_classes(method)
+    for inner_cls in cls.inner_classes:
+        yield from _iter_class_tree(inner_cls)
+
+
+def _iter_function_classes(func: Function) -> Iterator[Class]:
+    """Recorre las clases definidas dentro de una función o sus funciones anidadas."""
+    for nested in func.nested_functions:
+        yield from _iter_function_classes(nested)
+    for inner_cls in func.inner_classes:
+        yield from _iter_class_tree(inner_cls)
+
+
+def iter_module_functions(module: Module) -> Iterator[Function]:
+    """Funciones, funciones anidadas y métodos (incluyendo clases internas) en orden."""
+    for func in module.functions:
+        yield from _iter_function_tree(func)
     for cls in module.classes:
-        yield from cls.methods
+        yield from _iter_class_functions(cls)
+
+
+def iter_module_classes(module: Module) -> Iterator[Class]:
+    """Todas las clases de un módulo, incluyendo clases internas en clases o funciones."""
+    for func in module.functions:
+        yield from _iter_function_classes(func)
+    for cls in module.classes:
+        yield from _iter_class_tree(cls)
+
+
+_OVERLOAD_DECORATORS = frozenset({"overload"})
+
+
+def is_overload_function(function: Function) -> bool:
+    """Indica si la función o método es un stub ``@overload`` de tipado."""
+    for decorator in getattr(function, "decorators", None) or []:
+        names = (decorator.name or "", decorator.qualified_name or "")
+        if any(name.rsplit(".", 1)[-1] in _OVERLOAD_DECORATORS for name in names):
+            return True
+    return False
+
+
+def non_overload_methods(cls: Class) -> list[Function]:
+    """Métodos de ``cls`` excluyendo declaraciones stub ``@overload``."""
+    return [method for method in cls.methods if not is_overload_function(method)]
 
 
 def is_staticmethod(function: Function) -> bool:
@@ -172,9 +229,14 @@ def _is_stub_statement(statement: astroid_nodes.NodeNG) -> bool:
             return False
 
 
+_TYPING_PROTOCOL_PREFIXES = frozenset({"typing", "typing_extensions"})
+
+
 def is_interface_class(cls: Class) -> bool:
     """Indica si la clase es una interfaz: abstracta (``ABC``, ``ABCMeta`` o con métodos
-    abstractos) o un ``Protocol`` explícito (``typing.Protocol`` o ``Protocol[T]``).
+    abstractos) o un ``Protocol`` explícito de tipado (``typing.Protocol``,
+    ``typing_extensions.Protocol`` o ``Protocol[T]`` sin prefijo de otro módulo como
+    ``asyncio.Protocol``).
 
     Args:
         cls: Clase a comprobar.
@@ -185,12 +247,25 @@ def is_interface_class(cls: Class) -> bool:
     if getattr(cls, "is_abstract_class", False):
         return True
     bases = getattr(cls, "base_classes", None) or []
-    return any(_base_name(str(base)) == "Protocol" for base in bases)
+    return any(_is_typing_protocol_base(str(base)) for base in bases)
 
 
-def _base_name(base: str) -> str:
-    """Nombre simple de una base, sin módulo ni parámetros genéricos (``Protocol[T]``)."""
-    return base.split("[", 1)[0].rsplit(".", 1)[-1]
+def _is_typing_protocol_base(base: str) -> bool:
+    """Indica si ``base`` corresponde a ``typing.Protocol`` (no ``asyncio.Protocol``)."""
+    cleaned = base.split("[", 1)[0].strip()
+    if not cleaned:
+        return False
+    # Astroid representa ``typing.Protocol[T]`` con un ``ClassDef`` sintético cuyo
+    # ``qname()`` es ``".Protocol"`` (módulo vacío).
+    if cleaned in ("Protocol", ".Protocol"):
+        return True
+    if "." not in cleaned:
+        return False
+    module_part, _, name = cleaned.rpartition(".")
+    if name != "Protocol":
+        return False
+    root_module = module_part.split(".", 1)[0]
+    return root_module in _TYPING_PROTOCOL_PREFIXES
 
 
 def is_irrefutable_pattern(pattern: astroid_nodes.NodeNG | None) -> bool:

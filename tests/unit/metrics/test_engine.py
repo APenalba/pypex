@@ -3,7 +3,7 @@
 from pypex.metrics.base import BaseMetric
 from pypex.metrics.engine import MetricsEngine
 from pypex.metrics.registry import get_registry
-from pypex.parser.code_entities import Function, Module, Project
+from pypex.parser.code_entities import Class, Function, Module, Project
 
 
 class ConstantMetric(BaseMetric):
@@ -137,3 +137,66 @@ class TestGetMetricsInfo:
         info = engine.get_metrics_info()
 
         assert list(info) == ["good"]
+
+
+class TestNestedEntities:
+    """``get_entities_from_module`` emite funciones anidadas y clases internas como hijos."""
+
+    @staticmethod
+    def _module() -> Module:
+        helper = Function(name="helper")
+        local_method = Function(name="local_method")
+        local_cls = Class(name="LocalClass", methods=[local_method])
+        outer = Function(name="outer", nested_functions=[helper], inner_classes=[local_cls])
+        deep_helper = Function(name="deep_helper")
+        method = Function(name="method", nested_functions=[deep_helper])
+        inner_method = Function(name="inner_method")
+        deepest = Class(name="Deepest")
+        inner = Class(name="Inner", methods=[inner_method], inner_classes=[deepest])
+        outer_cls = Class(name="Outer", methods=[method], inner_classes=[inner])
+        return Module(name="m", functions=[outer], classes=[outer_cls])
+
+    def test_tree_shape(self):
+        engine = MetricsEngine(specific_metrics=[ConstantMetric()])
+
+        outer, outer_cls = engine.get_entities_from_module(self._module())
+
+        assert (outer.name, outer.entity_type) == ("outer", "function")
+        assert [(c.name, c.entity_type) for c in outer.children] == [
+            ("helper", "function"),
+            ("LocalClass", "class"),
+        ]
+        assert [(c.name, c.entity_type) for c in outer.children[1].children] == [
+            ("local_method", "method"),
+        ]
+        assert [(c.name, c.entity_type) for c in outer_cls.children] == [
+            ("method", "method"),
+            ("Inner", "class"),
+        ]
+        method, inner = outer_cls.children
+        assert [(c.name, c.entity_type) for c in method.children] == [("deep_helper", "function")]
+        assert [(c.name, c.entity_type) for c in inner.children] == [
+            ("inner_method", "method"),
+            ("Deepest", "class"),
+        ]
+
+    def test_every_nested_entity_gets_metrics(self):
+        engine = MetricsEngine(specific_metrics=[ConstantMetric(value=3.0)])
+
+        results = engine.get_entities_from_module(self._module())
+
+        walked = [entity for result in results for entity in result.walk()]
+        assert [entity.name for entity in walked] == [
+            "outer",
+            "helper",
+            "LocalClass",
+            "local_method",
+            "Outer",
+            "method",
+            "deep_helper",
+            "Inner",
+            "inner_method",
+            "Deepest",
+        ]
+        functions = [e for e in walked if e.entity_type in ("function", "method")]
+        assert all(e.metrics.metrics == {"constant_metric": 3.0} for e in functions)

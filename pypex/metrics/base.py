@@ -407,7 +407,8 @@ class BaseMetric(IMetric):
             InvalidEntityError: Si la entidad no es de un tipo soportado o si
                                 se intenta calcular un Proyecto genéricamente.
         """
-        logger.debug(f"Calculando métrica {self.name} para entidad {entity.name}")
+        entity_label = getattr(entity, "name", repr(entity))
+        logger.debug(f"Calculando métrica {self.name} para entidad {entity_label}")
         if isinstance(entity, Function):
             return self.calculate_function(entity)
         elif isinstance(entity, Class):

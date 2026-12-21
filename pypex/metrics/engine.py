@@ -189,8 +189,25 @@ class MetricsEngine:
         with memoization_scope():
             return self._class_result(cls)
 
+    def _function_result(
+        self, func: Function, entity_type: str | None = None
+    ) -> EntityAnalysisResult:
+        """Resultado de una función o método con sus funciones y clases anidadas."""
+        resolved_type = entity_type or _entity_type(func)
+        func_result = EntityAnalysisResult(
+            name=func.name,
+            entity_type=resolved_type,
+            metrics=self.calculate_all(func),
+            source_info=_source_info(func),
+        )
+        for nested in func.nested_functions:
+            func_result.children.append(self._function_result(nested, "function"))
+        for inner_cls in func.inner_classes:
+            func_result.children.append(self._class_result(inner_cls))
+        return func_result
+
     def _class_result(self, cls: Class) -> EntityAnalysisResult:
-        """Resultado de la clase con un hijo por método (dentro de un ámbito memoizado)."""
+        """Resultado de la clase con sus métodos y clases internas (dentro de un ámbito memoizado)."""
         # Métricas de la definición de la clase
         class_metrics = self.calculate_all(cls)
 
@@ -202,16 +219,13 @@ class MetricsEngine:
             source_info=_source_info(cls),
         )
 
-        # Calcular métricas para cada método
+        # Calcular métricas para cada método (incluidas sus entidades anidadas)
         for method in cls.methods:
-            method_metrics = self.calculate_all(method)
-            method_result = EntityAnalysisResult(
-                name=method.name,
-                entity_type="method",
-                metrics=method_metrics,
-                source_info=_source_info(method),
-            )
-            class_result.children.append(method_result)
+            class_result.children.append(self._function_result(method, "method"))
+
+        # Calcular métricas para cada clase interna recursivamente
+        for inner_cls in cls.inner_classes:
+            class_result.children.append(self._class_result(inner_cls))
 
         return class_result
 
@@ -287,16 +301,11 @@ class MetricsEngine:
             return list(self._module_entities(module))
 
     def _module_entities(self, module: Module) -> Iterator[EntityAnalysisResult]:
-        """Funciones del módulo y, después, sus clases con sus métricas."""
+        """Funciones del módulo y, después, sus clases con sus métricas (recursivamente)."""
         for func in module.functions:
-            yield EntityAnalysisResult(
-                name=func.name,
-                entity_type="function",
-                metrics=self.calculate_all(func),
-                source_info=_source_info(func),
-            )
+            yield self._function_result(func, "function")
         for cls in module.classes:
-            yield self.calculate_all_for_class(cls)
+            yield self._class_result(cls)
 
     def get_metrics_info(self) -> dict[str, dict]:
         """Obtiene información sobre todas las métricas disponibles (descripción, umbrales).
