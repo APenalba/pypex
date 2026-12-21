@@ -4,7 +4,12 @@ from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from pypex.core._metric_values import extract_metric_scalar, iter_file_entities
+from pypex.core._metric_values import (
+    CLASS_LEVEL_METRICS,
+    extract_metric_scalar,
+    is_finite_number,
+    iter_file_entities,
+)
 from pypex.core._thresholds import metric_thresholds
 from pypex.core.results import EntityAnalysisResult, FileAnalysisResult, ProjectAnalysisResult
 from pypex.services.logging_service import get_logger
@@ -13,8 +18,24 @@ logger = get_logger(__name__)
 
 AggregationFunction = Callable[[list[float]], float]
 
-# Tipos de entidad que se agregan si no se indican otros
+# Tipos de entidad que se agregan si no se indican otros (rankings/consultas genéricas)
 DEFAULT_ENTITY_TYPES = ("function", "class", "method")
+
+# Métricas puramente de clase (no tienen sentido en funciones/métodos)
+_CLASS_ONLY_METRICS = CLASS_LEVEL_METRICS - {"lines_of_code"}
+
+
+def default_entity_types_for_metric(metric_name: str) -> tuple[str, ...]:
+    """Tipos de entidad por defecto al agregar ``metric_name`` sin doble conteo.
+
+    Las métricas de función/método ya se resumen en la clase, así que sumar clases y
+    métodos a la vez los contaría dos veces: por defecto solo se agregan funciones y
+    métodos (o solo clases para métricas exclusivas de clase como ``lcom4``).
+    """
+    if metric_name in _CLASS_ONLY_METRICS:
+        return ("class",)
+    return ("function", "method")
+
 
 # Límites (en líneas) de los ficheros pequeños (<) y medianos (<=)
 _SMALL_FILE_LINES = 100
@@ -46,13 +67,19 @@ def aggregate_metrics(
     metric_name: str,
     aggregation_func: AggregationFunction,
     entity_types: Iterable[str],
+    *,
+    prefer_module_sloc: bool = False,
 ) -> dict[str, float]:
     """Agrega ``metric_name`` por archivo y en todo el proyecto con ``aggregation_func``."""
     collected_values: list[float] = []
     file_aggregations: dict[str, float] = {}
 
     for file_path, file_result in results.files.items():
-        file_values = _file_values(file_result, metric_name, entity_types)
+        file_values = (
+            _file_sloc_values(file_result)
+            if prefer_module_sloc and metric_name == "lines_of_code"
+            else _file_values(file_result, metric_name, entity_types)
+        )
         if file_values:
             collected_values.extend(file_values)
             file_aggregations[file_path] = aggregation_func(file_values)
@@ -67,6 +94,26 @@ def aggregate_metrics(
         "average_per_file": _mean(file_aggregations.values()),
         **file_aggregation_keys(file_aggregations, getattr(results, "root_path", None)),
     }
+
+
+def _file_sloc_values(file_result: FileAnalysisResult) -> list[float]:
+    """SLOC sin doble conteo de un archivo: ``total_sloc`` del módulo o entidades raíz."""
+    if not file_result.was_successful:
+        return []
+    module_metrics = getattr(file_result, "module_metrics", None)
+    raw_metrics = getattr(module_metrics, "metrics", None) if module_metrics is not None else None
+    if isinstance(raw_metrics, dict):
+        loc = raw_metrics.get("lines_of_code")
+        if isinstance(loc, dict):
+            total_sloc = loc.get("total_sloc", loc.get("sloc"))
+            if is_finite_number(total_sloc):
+                return [float(total_sloc)]
+        elif is_finite_number(loc):
+            return [float(loc)]
+    # Fallback para resultados sintéticos sin module_metrics: solo entidades raíz,
+    # ya que ``total_sloc`` de una clase ya incluye las líneas de sus métodos.
+    values = (extract_metric_scalar(entity, "lines_of_code") for entity in file_result.entities)
+    return [value for value in values if value is not None]
 
 
 def _file_values(
@@ -139,7 +186,12 @@ def top_entities_by_metric(
     limit: int,
     entity_types: Iterable[str],
 ) -> list[dict[str, Any]]:
-    """Las ``limit`` entidades con valores más altos de ``metric_name``."""
+    """Las ``limit`` entidades con valores más altos de ``metric_name``.
+
+    Recorre las entidades a cualquier profundidad (métodos de clases anidadas,
+    funciones dentro de métodos...); su nombre es el cualificado por sus padres
+    (``Externa.Interna.metodo``). Los valores no finitos (NaN, infinitos) se omiten.
+    """
     rows: list[dict[str, Any]] = []
     for file_path, file_result in results.files.items():
         if file_result.was_successful:
@@ -152,11 +204,22 @@ def top_entities_by_metric(
 def _entities_with_parent(
     file_result: FileAnalysisResult,
 ) -> Iterator[tuple[EntityAnalysisResult, str | None]]:
-    """Entidades del archivo con el nombre de su padre (None en las de primer nivel)."""
-    for parent in file_result.entities:
-        yield parent, None
-        for child in parent.children:
-            yield child, parent.name
+    """Entidades del archivo (a cualquier profundidad) con el nombre cualificado de su padre.
+
+    Recorre ``entities`` y sus ``children`` en preorden; las de primer nivel tienen
+    padre None.
+    """
+    yield from _walk_with_parent(file_result.entities, None)
+
+
+def _walk_with_parent(
+    entities: Iterable[EntityAnalysisResult], parent_name: str | None
+) -> Iterator[tuple[EntityAnalysisResult, str | None]]:
+    for entity in entities:
+        yield entity, parent_name
+        if entity.children:
+            qualified = f"{parent_name}.{entity.name}" if parent_name else entity.name
+            yield from _walk_with_parent(entity.children, qualified)
 
 
 def _metric_rows(
@@ -232,6 +295,8 @@ def _complexity_summary(
     distribution = {"low": 0, "medium": 0, "high": 0}
     totals = {"cyclomatic_complexity": 0, "cognitive_complexity": 0}
 
+    # ``extract_metric_scalar`` devuelve None para valores no finitos (NaN, infinitos):
+    # no se suman ni se clasifican (``int(inf)`` fallaría y NaN no tiene banda)
     for entity in _iter_callables(results):
         cognitive = extract_metric_scalar(entity, "cognitive_complexity")
         if cognitive is not None:

@@ -69,11 +69,15 @@ class AnalysisError:
     line_number: int | None = None
 
     def __str__(self) -> str:
-        location = (
-            f" at {self.file_path}:{self.line_number}"
-            if self.file_path and self.line_number
-            else ""
-        )
+        """``[SEVERIDAD] componente: mensaje at archivo[:línea]``.
+
+        La ubicación incluye el archivo aunque no haya número de línea (p. ej. un
+        error de lectura o un fallo de Astroid de todo el archivo).
+        """
+        location = ""
+        if self.file_path:
+            line = f":{self.line_number}" if self.line_number is not None else ""
+            location = f" at {self.file_path}{line}"
         return f"[{self.severity.value.upper()}] {self.component}: {self.message}{location}"
 
 
@@ -166,10 +170,15 @@ def _file_error_lists(file_result: FileAnalysisResult) -> list[list[AnalysisErro
     return error_lists
 
 
-def _reaches(entity: EntityAnalysisResult, metric_name: str, threshold: float) -> bool:
-    """Indica si el valor de ``metric_name`` en ``entity`` alcanza ``threshold``."""
-    value = entity.metrics.get_metric_value(metric_name)
-    return value is not None and value >= threshold
+def _metric_scalar(entity: EntityAnalysisResult, metric_name: str) -> float | None:
+    """Valor escalar (finito) de ``metric_name`` en ``entity``, también si es compuesta.
+
+    Usa ``extract_metric_scalar`` (importado aquí: ``_metric_values`` depende de este
+    módulo), la misma reducción que los umbrales y los reportes.
+    """
+    from pypex.core._metric_values import extract_metric_scalar
+
+    return extract_metric_scalar(entity, metric_name)
 
 
 @dataclass
@@ -208,9 +217,8 @@ class ProjectAnalysisResult:
             ),
             "total_lines_of_code": self.total_lines_of_code,
             "analysis_time_seconds": self.analysis_time_ms / 1000,
-            "critical_errors": len(
-                [e for e in self.global_errors if e.severity == ErrorSeverity.CRITICAL]
-            ),
+            # Globales y de archivo (p. ej. un archivo que no se pudo leer o analizar)
+            "critical_errors": len(self.get_all_errors(ErrorSeverity.CRITICAL)),
             "has_project_metrics": self.project_metrics is not None,
         }
 
@@ -220,22 +228,21 @@ class ProjectAnalysisResult:
         """Encuentra las entidades con valores más altos para una métrica.
 
         Recorre las entidades de los archivos analizados con éxito a cualquier
-        profundidad (métodos de clases, clases anidadas...).
+        profundidad (métodos de clases, clases anidadas...). Las métricas compuestas
+        (dict de componentes, p. ej. Halstead) se reducen a su escalar representativo
+        como en los umbrales; los valores no finitos se ignoran.
         """
-        hot_spots = [
-            entity
+        scored = [
+            (value, entity)
             for file_result in self.files.values()
             if file_result.was_successful
             for entity in file_result.iter_entities()
-            if _reaches(entity, metric_name, threshold)
+            if (value := _metric_scalar(entity, metric_name)) is not None and value >= threshold
         ]
 
-        # Ordenar por valor de métrica descendente
-        hot_spots.sort(
-            key=lambda e: e.metrics.get_metric_value(metric_name) or 0,
-            reverse=True,
-        )
-        return hot_spots[:limit]
+        # Ordenar por valor de métrica descendente (estable ante empates)
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [entity for _value, entity in scored[:limit]]
 
     def get_all_errors(
         self, min_severity: ErrorSeverity = ErrorSeverity.WARNING

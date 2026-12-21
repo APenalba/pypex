@@ -5,6 +5,7 @@ métrica (simple o compuesta) al escalar que se compara con los umbrales y recor
 entidades de los archivos analizados.
 """
 
+import math
 from collections.abc import Iterator
 from typing import Any, TypeGuard
 
@@ -33,6 +34,9 @@ _SCALAR_COMPONENT_PRIORITY = (
     "sum",
     "aggregate",
     "value",
+    # Índice de mantenibilidad: el riesgo (100 - MI) crece con el problema, como los
+    # umbrales; sin él la métrica opcional sumaría MI, volumen, CC... al no registrarse
+    "maintainability_risk",
     "lcom4",
     "cbo",
     "distance_main_sequence",
@@ -51,6 +55,11 @@ _SCALAR_COMPONENT_PRIORITY = (
 def is_number(value: Any) -> TypeGuard[int | float]:
     """True si ``value`` es int/float (los bool no cuentan)."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_finite_number(value: Any) -> TypeGuard[int | float]:
+    """True si ``value`` es un número (no bool) finito: ni NaN ni infinito."""
+    return is_number(value) and math.isfinite(value)
 
 
 def aggregation_entity_type(entity: EntityAnalysisResult) -> str | None:
@@ -86,6 +95,9 @@ def iter_successful_entities(
                 yield file_path, entity
 
 
+_OPT_IN_METRIC_CACHE: dict[str, Any] = {}
+
+
 def registered_metric(metric_name: str) -> Any | None:
     """Métrica registrada con ``metric_name``, o None si no existe o falla el registro."""
     try:
@@ -94,6 +106,22 @@ def registered_metric(metric_name: str) -> Any | None:
         return get_registry().get_metric(metric_name)
     except Exception:
         return None
+
+
+def resolve_metric(metric_name: str) -> Any | None:
+    """Métrica registrada o, si no está en el registro, una métrica opcional conocida."""
+    metric = registered_metric(metric_name)
+    if metric is not None:
+        return metric
+    if metric_name == "maintainability_index":
+        cached = _OPT_IN_METRIC_CACHE.get(metric_name)
+        if cached is None:
+            from pypex.metrics.design.maintainability_index import MaintainabilityIndexMetric
+
+            cached = MaintainabilityIndexMetric()
+            _OPT_IN_METRIC_CACHE[metric_name] = cached
+        return cached
+    return None
 
 
 def extract_metric_scalar(entity: EntityAnalysisResult, metric_name: str) -> float | None:
@@ -106,13 +134,16 @@ def extract_metric_scalar(entity: EntityAnalysisResult, metric_name: str) -> flo
     numéricos.
 
     Returns:
-        El valor como ``float`` o None si la métrica no está disponible.
+        El valor como ``float`` o None si la métrica no está disponible o su valor no
+        es finito (NaN o infinito: un dato inválido, no una alerta ni un mínimo).
     """
     value = entity.metrics.get_metric_value(metric_name)
     if is_number(value):
-        return float(value)
-    raw = _composite_metric(entity, metric_name, value)
-    return None if raw is None else _reduce_composite(entity, metric_name, raw)
+        scalar: float | None = float(value)
+    else:
+        raw = _composite_metric(entity, metric_name, value)
+        scalar = None if raw is None else _reduce_composite(entity, metric_name, raw)
+    return scalar if scalar is not None and math.isfinite(scalar) else None
 
 
 def _composite_metric(
@@ -143,7 +174,7 @@ def _aggregate_with_metric(
     ``volume`` en funciones y ``avg_volume`` en clases; sin el tipo se acababa sumando
     volumen, esfuerzo, tiempo...).
     """
-    metric = registered_metric(metric_name)
+    metric = resolve_metric(metric_name)
     if metric is None or not hasattr(metric, "aggregate_result"):
         return None
     try:
@@ -156,9 +187,9 @@ def _aggregate_with_metric(
 def _representative_component(raw: dict[str, Any]) -> float | None:
     """Primer componente numérico por prioridad o, si no hay, la suma de los numéricos."""
     component = next(
-        (raw[key] for key in _SCALAR_COMPONENT_PRIORITY if is_number(raw.get(key))), None
+        (raw[key] for key in _SCALAR_COMPONENT_PRIORITY if is_finite_number(raw.get(key))), None
     )
     if component is not None:
         return float(component)
-    numeric_values = [value for value in raw.values() if is_number(value)]
+    numeric_values = [value for value in raw.values() if is_finite_number(value)]
     return float(sum(numeric_values)) if numeric_values else None

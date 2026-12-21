@@ -19,6 +19,7 @@ METRIC_LABELS = {
     "lcom4": "Cohesión (LCOM4)",
     "lines_of_code": "Líneas de código",
     "logical_complexity": "Complejidad lógica",
+    "maintainability_index": "Índice de mantenibilidad",
     "nested_comprehension_depth": "Anidamiento de comprehensions",
     "nesting_depth": "Profundidad de anidamiento",
     "parameter_count": "Número de parámetros",
@@ -55,6 +56,12 @@ _METRIC_RECOMMENDATIONS = {
         "priority": "Media",
         "action": "Reducir anidamiento en",
         "description": "función(es) con anidamiento excesivo. Use cláusulas de guarda y extracción de métodos.",
+    },
+    "maintainability_index": {
+        "icon": "🛠️",
+        "priority": "Media",
+        "action": "Mejorar mantenibilidad en",
+        "description": "entidad(es) con bajo índice de mantenibilidad. Reduzca el volumen, la complejidad y el tamaño.",
     },
 }
 

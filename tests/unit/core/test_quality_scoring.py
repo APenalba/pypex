@@ -26,13 +26,6 @@ from pypex.metrics import get_registry
 from pypex.metrics.thresholds import get_threshold_config
 
 
-@pytest.fixture(autouse=True)
-def _normal_profile():
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_threshold_config().set_active_profile("normal")
-
-
 def _entity(name, metrics, entity_type="function"):
     return EntityAnalysisResult(
         name=name,
@@ -71,31 +64,49 @@ class TestEntityScoreWithoutEntities:
     def test_empty_project_without_errors_is_perfect(self):
         assert entity_score(_project(), 0) == 100.0
 
-    def test_critical_errors_penalize_project_without_entities(self):
+    def test_valid_file_without_entities_is_perfect(self):
+        assert entity_score(_project(_file("constants.py")), 0) == 100.0
+
+    def test_critical_errors_without_entities_score_zero(self):
         project = _project(_file("a.py", errors=[_error(ErrorSeverity.CRITICAL)]))
 
-        assert entity_score(project, 0) == 90.0
+        assert entity_score(project, 0) == 0.0
 
-    def test_global_critical_errors_penalize_project_without_entities(self):
+    def test_global_critical_errors_without_entities_score_zero(self):
         project = _project(global_errors=[_error(ErrorSeverity.CRITICAL)] * 2)
 
-        assert entity_score(project, 0) == 80.0
+        assert entity_score(project, 0) == 0.0
 
-    def test_all_files_with_syntax_errors_do_not_score_100(self):
+    def test_all_files_with_syntax_errors_score_zero(self):
         # Los errores de sintaxis se registran con severidad ERROR (archivo fallido)
         project = _project(
             _file("a.py", errors=[_error(ErrorSeverity.ERROR, "ast_parser")]),
             _file("b.py", errors=[_error(ErrorSeverity.ERROR, "ast_parser")]),
         )
 
-        assert entity_score(project, 0) == 80.0
-        assert basic_quality_report(project, "normal")["overall_quality_score"] == 80.0
-        assert detailed_quality_report(project, "normal")["overall_score"] == 80.0
+        assert entity_score(project, 0) == 0.0
+        assert basic_quality_report(project, "normal")["overall_quality_score"] == 0.0
+        assert detailed_quality_report(project, "normal")["overall_score"] == 0.0
 
-    def test_penalty_is_capped_at_50(self):
-        files = [_file(f"f{i}.py", errors=[_error(ErrorSeverity.CRITICAL)]) for i in range(8)]
+    def test_ten_of_ten_failed_files_score_zero(self):
+        files = [_file(f"f{i}.py", errors=[_error(ErrorSeverity.CRITICAL)]) for i in range(10)]
 
-        assert entity_score(_project(*files), 0) == 50.0
+        assert entity_score(_project(*files), 0) == 0.0
+
+    def test_warnings_only_without_entities_is_perfect(self):
+        project = _project(_file("a.py", errors=[_error(ErrorSeverity.WARNING)]))
+
+        assert entity_score(project, 0) == 100.0
+
+    def test_partial_failure_in_script_only_project_scales_by_success_ratio(self):
+        files = [_file(f"script_{i}.py") for i in range(9)]
+        files.append(_file("broken.py", errors=[_error(ErrorSeverity.ERROR, "ast_parser")]))
+        project = _project(*files)
+
+        assert entity_score(project, 0) == pytest.approx(90.0)
+        assert basic_quality_report(project, "normal")["overall_quality_score"] == pytest.approx(
+            90.0
+        )
 
 
 def _nested_file():
@@ -169,7 +180,8 @@ class TestCountFatalProblems:
             _file("broken.py", errors=[_error(ErrorSeverity.ERROR)]),
         )
 
-        assert entity_score(project, 0) == 90.0
+        # La mitad de los archivos fallan: el score no puede superar 50
+        assert entity_score(project, 0) == 50.0
 
 
 class TestDescribeProblemEntityType:
@@ -264,3 +276,235 @@ class TestEntityThresholdResolverExplicitProfile:
 
     def test_very_high_level_uses_high_threshold(self):
         assert self._thresholds("normal", "very_high")[0] == 1000.0
+
+
+def _clean_file(name, failed=False, critical=False):
+    """Archivo con una entidad sin problemas; opcionalmente fallido."""
+    if failed:
+        severity = ErrorSeverity.CRITICAL if critical else ErrorSeverity.ERROR
+        return _file(name, errors=[_error(severity)])
+    return _file(name, [_entity(f"f_{name}", {"cyclomatic_complexity": 1.0})])
+
+
+class TestFileSuccessRatioScaling:
+    """El score refleja honestamente la proporción de archivos que no se analizaron."""
+
+    @pytest.mark.parametrize(
+        ("failed", "total", "expected"),
+        [(0, 4, 100.0), (1, 4, 75.0), (2, 4, 50.0), (3, 4, 25.0), (1, 10, 90.0)],
+    )
+    def test_score_scales_with_successful_files(self, failed, total, expected):
+        files = [_clean_file(f"f{i}.py", failed=i < failed) for i in range(total)]
+
+        assert entity_score(_project(*files), 0) == pytest.approx(expected)
+
+    def test_half_failed_files_never_exceed_50(self):
+        files = [_clean_file(f"f{i}.py", failed=i % 2 == 0, critical=True) for i in range(6)]
+        project = _project(*files)
+
+        assert entity_score(project, 0) <= 50.0
+        assert basic_quality_report(project, "normal")["overall_quality_score"] <= 50.0
+        assert detailed_quality_report(project, "normal")["overall_score"] <= 50.0
+
+    def test_entity_penalty_and_file_ratio_combine(self):
+        files = [
+            _file("ok.py", [_entity("a", {}), _entity("b", {})]),
+            _clean_file("broken.py", failed=True),
+        ]
+
+        # 1 de 2 entidades penalizada (50) y la mitad de archivos fallidos (x0.5)
+        assert entity_score(_project(*files), 1) == pytest.approx(25.0)
+
+    def test_global_critical_errors_penalize_with_cap(self):
+        project = _project(_clean_file("ok.py"), global_errors=[_error(ErrorSeverity.CRITICAL)] * 8)
+
+        assert entity_score(project, 0) == 50.0
+
+    def test_failed_file_critical_is_not_double_counted(self):
+        """El crítico de un archivo fallido ya se refleja en la proporción de archivos."""
+        project = _project(_clean_file("ok.py"), _clean_file("bad.py", failed=True, critical=True))
+
+        assert entity_score(project, 0) == 50.0
+
+
+def _graded_project():
+    """Proyecto con entidades en distintos niveles para los tres perfiles."""
+    values = [1, 6, 9, 12, 16, 22, 30, 45, 60, 80]
+    entities = [
+        _entity(f"f{index}", {"cyclomatic_complexity": float(value), "nesting_depth": 1.0})
+        for index, value in enumerate(values)
+    ]
+    return _project(_file("pkg/a.py", entities[:5]), _file("pkg/b.py", entities[5:]))
+
+
+class TestUnifiedMonotonicScore:
+    """Mismo score en los dos reportes y monótono strict <= normal <= permissive."""
+
+    @staticmethod
+    def _scores(project, profile):
+        get_threshold_config().set_active_profile(profile)
+        basic = basic_quality_report(project, profile)["overall_quality_score"]
+        detailed = detailed_quality_report(project, profile)["overall_score"]
+        return basic, detailed
+
+    @pytest.mark.parametrize("profile", ["strict", "normal", "permissive"])
+    def test_basic_and_detailed_scores_are_identical(self, profile):
+        basic, detailed = self._scores(_graded_project(), profile)
+
+        assert basic == pytest.approx(detailed)
+
+    def test_scores_are_monotonic_across_profiles(self):
+        project = _graded_project()
+        strict = self._scores(project, "strict")
+        normal = self._scores(project, "normal")
+        permissive = self._scores(project, "permissive")
+
+        for index in range(2):
+            assert strict[index] <= normal[index] <= permissive[index]
+        assert strict[0] < permissive[0]
+
+    def test_strict_report_score_never_exceeds_normal_report_score(self):
+        """El score que muestra cada perfil (básico en normal, detallado en strict)."""
+        project = _graded_project()
+        get_threshold_config().set_active_profile("normal")
+        normal_shown = basic_quality_report(project, "normal")["overall_quality_score"]
+        get_threshold_config().set_active_profile("strict")
+        strict_shown = detailed_quality_report(project, "strict")["overall_score"]
+
+        assert strict_shown <= normal_shown
+
+    def test_high_only_entities_weigh_half(self):
+        # normal: cyclomatic medium=20, high=50 -> 25 es HIGH (0.5), 60 VERY_HIGH (1)
+        project = _project(
+            _file(
+                "a.py",
+                [
+                    _entity("ok", {"cyclomatic_complexity": 1.0}),
+                    _entity("high", {"cyclomatic_complexity": 25.0}),
+                    _entity("very", {"cyclomatic_complexity": 60.0}),
+                    _entity("ok2", {"cyclomatic_complexity": 2.0}),
+                ],
+            )
+        )
+
+        basic, detailed = self._scores(project, "normal")
+
+        assert basic == detailed == pytest.approx(100 - (1.5 / 4) * 100)
+
+    def test_detailed_metric_analysis_has_disjoint_counts(self):
+        project = _project(
+            _file(
+                "a.py",
+                [
+                    _entity("high", {"cyclomatic_complexity": 25.0}),
+                    _entity("very", {"cyclomatic_complexity": 60.0}),
+                ],
+            )
+        )
+
+        analysis = detailed_quality_report(project, "normal")["metrics_analysis"][
+            "cyclomatic_complexity"
+        ]
+
+        assert analysis["high_complexity_entities"] == 1
+        assert analysis["medium_complexity_entities"] == 2
+        assert analysis["very_high_entities"] == 1
+        assert analysis["high_only_entities"] == 1
+
+    def test_basic_report_keeps_backward_compatible_keys(self):
+        report = basic_quality_report(_graded_project(), "normal")
+
+        for key in (
+            "analysis_type",
+            "threshold_profile",
+            "threshold_level",
+            "overall_quality_score",
+            "total_entities",
+            "problematic_entities",
+            "unique_problematic_entities",
+            "files_with_issues",
+            "critical_errors",
+            "recommendations",
+        ):
+            assert key in report
+        assert report["problematic_entities"]["cyclomatic_complexity"] == 5
+        assert report["files_with_issues"] == 1
+
+
+class TestThresholdQueriesDoNotMutateActiveProfile:
+    """Consultar con un perfil explícito nunca cambia el perfil activo global."""
+
+    def test_entity_threshold_with_profile_does_not_call_set_active_profile(self):
+        config = get_threshold_config()
+        with patch.object(config, "set_active_profile", wraps=config.set_active_profile) as spy:
+            resolver = entity_threshold_resolver("lines_of_code", "high", "strict")
+            resolver(_entity("C", {"lines_of_code": 1.0}, "class"))
+
+        spy.assert_not_called()
+
+    def test_profile_scope_is_thread_local(self):
+        import threading
+
+        config = get_threshold_config()
+        seen: dict[str, float] = {}
+        inside = threading.Event()
+        release = threading.Event()
+
+        def strict_reader():
+            with config.profile_scope("strict"):
+                seen["strict"] = config.get_thresholds("cyclomatic_complexity")["high"]
+                inside.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=strict_reader)
+        thread.start()
+        inside.wait(5)
+        seen["main"] = config.get_thresholds("cyclomatic_complexity")["high"]
+        release.set()
+        thread.join(5)
+
+        assert seen["strict"] == pytest.approx(35.0)
+        assert seen["main"] == pytest.approx(50.0)
+        assert config.active_profile == "normal"
+
+    def test_metric_accepting_profile_receives_it(self):
+        from pypex.core._thresholds import entity_threshold
+
+        calls: list = []
+
+        class _Metric:
+            def get_thresholds_for_entity(self, entity_type, profile=None):
+                calls.append((entity_type, profile))
+                return {"high": 42.0}
+
+        with patch("pypex.core._thresholds.registered_metric", return_value=_Metric()):
+            value = entity_threshold("custom", "class", "high", 1.0, profile="strict")
+
+        assert value == 42.0
+        assert calls == [("class", "strict")]
+
+    @pytest.mark.parametrize("level", ["extreme", "", "HIGH"])
+    def test_unknown_level_is_rejected(self, level):
+        from pypex.core._problems import entities_above_threshold
+
+        with pytest.raises(ValueError, match="Nivel de umbral no válido"):
+            entities_above_threshold(_graded_project(), "cyclomatic_complexity", level)
+
+    def test_very_high_is_an_alias_of_high(self):
+        from pypex.core._problems import entities_above_threshold
+
+        project = _graded_project()
+
+        def names(level):
+            found = entities_above_threshold(project, "cyclomatic_complexity", level)
+            return [info["entity"].name for info in found]
+
+        assert names("very_high") == names("high") == ["f9", "f8"]
+        assert names("medium") == ["f9", "f8", "f7", "f6", "f5"]
+
+    def test_default_threshold_fallback_is_unified(self):
+        from pypex.core._thresholds import _DEFAULT_THRESHOLDS
+        from pypex.metrics.thresholds import GENERIC_THRESHOLDS
+
+        assert _DEFAULT_THRESHOLDS == GENERIC_THRESHOLDS
+        assert get_threshold_config()._get_generic_thresholds("x") == GENERIC_THRESHOLDS

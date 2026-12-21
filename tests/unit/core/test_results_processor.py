@@ -514,9 +514,9 @@ class TestResultsProcessor:
     @patch("pypex.core.results_processor.get_config")
     def test_generate_quality_report_strict_profile(self, mock_get_config, mock_project_result):
         """Prueba que profile 'strict' retorna None."""
-        mock_config = Mock()
-        mock_config.get.return_value = "strict"
-        mock_get_config.return_value = mock_config
+        mock_get_config.return_value = Mock()
+        # El perfil de los reportes lo fija ThresholdConfig (sincronizado con la config)
+        get_threshold_config().set_active_profile("strict")
 
         processor = ResultsProcessor()
 
@@ -537,9 +537,9 @@ class TestResultsProcessor:
         mock_registry,
     ):
         """Prueba reporte de calidad con profile 'permissive'."""
-        mock_config = Mock()
-        mock_config.get.return_value = "permissive"
-        mock_get_config.return_value = mock_config
+        mock_get_config.return_value = Mock()
+        # El perfil de los reportes lo fija ThresholdConfig (sincronizado con la config)
+        get_threshold_config().set_active_profile("permissive")
         mock_get_threshold_config.return_value = mock_threshold_config
 
         with patch("pypex.metrics.get_registry") as mock_get_registry:
@@ -807,6 +807,7 @@ class TestResultsProcessor:
         child_entity.source_info = {}
         child_entity.name = "method_1"
         child_entity.entity_type = "method"
+        child_entity.children = []
         child_metrics = Mock(spec=MetricsResult)
         child_metrics.get_metric_value.return_value = 25
         child_entity.metrics = child_metrics
@@ -924,9 +925,9 @@ class TestResultsProcessor:
         self, mock_get_config, mock_project_result
     ):
         """Prueba que profile 'permissive' retorna None para reporte detallado."""
-        mock_config = Mock()
-        mock_config.get.return_value = "permissive"
-        mock_get_config.return_value = mock_config
+        mock_get_config.return_value = Mock()
+        # El perfil de los reportes lo fija ThresholdConfig (sincronizado con la config)
+        get_threshold_config().set_active_profile("permissive")
 
         processor = ResultsProcessor()
 
@@ -1310,9 +1311,9 @@ class TestResultsProcessorAdditionalCoverage:
         mock_entity,
     ):
         """Prueba reporte detallado con profile 'strict'."""
-        mock_config = Mock()
-        mock_config.get.return_value = "strict"
-        mock_get_config.return_value = mock_config
+        mock_get_config.return_value = Mock()
+        # El perfil de los reportes lo fija ThresholdConfig (sincronizado con la config)
+        get_threshold_config().set_active_profile("strict")
         mock_get_threshold_config.return_value = mock_threshold_config
 
         with patch("pypex.metrics.get_registry") as mock_get_registry:
@@ -2017,14 +2018,15 @@ class TestDetailedQualityScore:
         assert report["total_problems"] == 1
         assert report["total_entities_analyzed"] == 4
 
-    def test_score_is_never_below_basic_score(self):
+    def test_basic_and_detailed_scores_are_identical(self):
         project = self._project()
 
         basic = self.processor.generate_quality_report(project)
         advanced = self.processor.generate_detailed_quality_report(project)
 
-        assert basic["overall_quality_score"] == pytest.approx(50.0)
-        assert advanced["overall_score"] >= basic["overall_quality_score"]
+        # Misma fórmula: VERY_HIGH pesa 1 y solo HIGH pesa 0.5 en ambos reportes
+        assert basic["overall_quality_score"] == pytest.approx(62.5)
+        assert advanced["overall_score"] == pytest.approx(basic["overall_quality_score"])
 
     def test_scores_match_when_every_problem_is_very_high(self):
         project = _project_with_entities_list(
@@ -2143,3 +2145,62 @@ class TestProjectReportComplexitySummary:
         assert report["totals"]["cyclomatic_complexity"] == 3
         assert report["totals"]["cognitive_complexity"] == 4
         assert report["complexity_distribution"]["low"] == 1
+
+
+class TestProfileFollowsThresholdConfig:
+    """El perfil de los reportes es el activo de ThresholdConfig, sincronizado con la config."""
+
+    def test_config_set_updates_report_profile(self):
+        from pypex.services.config_service import get_config
+
+        get_config().set("thresholds_profile", "strict")
+
+        assert ResultsProcessor._threshold_profile() == "strict"
+        assert ResultsProcessor().generate_quality_report(_project_with_entities()) is None
+
+    def test_threshold_config_change_updates_config(self):
+        from pypex.services.config_service import get_config
+
+        get_threshold_config().set_active_profile("permissive")
+
+        assert get_config().get("thresholds_profile") == "permissive"
+        assert ResultsProcessor._threshold_profile() == "permissive"
+
+
+def _single_file_project(entities):
+    module = FileAnalysisResult(
+        file_path="p/a.py", module_name="p.a", file_size=10, line_count=10, entities=entities
+    )
+    return ProjectAnalysisResult(
+        project_name="p",
+        root_path="p",
+        analysis_timestamp="2026-01-01T00:00:00",
+        files={"p/a.py": module},
+    )
+
+
+class TestTopEntitiesRecursive:
+    """``get_top_entities_by_metric`` recorre entidades a cualquier profundidad."""
+
+    def test_nested_class_methods_are_included_with_qualified_name(self):
+        inner_method = _entity("deep", "method", 40)
+        inner = _entity("Inner", "class", 1, children=[inner_method])
+        outer = _entity("Outer", "class", 1, children=[inner])
+        project = _single_file_project([outer])
+
+        top = ResultsProcessor().get_top_entities_by_metric(project, "cyclomatic_complexity")
+
+        assert top[0]["entity_name"] == "Outer.Inner.deep"
+        assert top[0]["metric_value"] == 40
+
+    def test_non_finite_values_are_skipped(self):
+        entities = [
+            _entity("nan", "function", float("nan")),
+            _entity("inf", "function", float("inf")),
+            _entity("ok", "function", 3),
+        ]
+        project = _single_file_project(entities)
+
+        top = ResultsProcessor().get_top_entities_by_metric(project, "cyclomatic_complexity")
+
+        assert [row["entity_name"] for row in top] == ["ok"]

@@ -95,19 +95,26 @@ def entities_above_threshold(
 ) -> list[dict[str, Any]]:
     """Entidades que alcanzan el umbral de ``level`` junto con el archivo donde están.
 
-    Las clases solo se evalúan con métricas propias de clase. Con el perfil activo
-    (``profile`` None), las clases usan el umbral de su tipo en las métricas con
-    escala propia (p. ej. líneas de código), como en ``find_problematic_entities``.
+    Las clases solo se evalúan con métricas propias de clase y usan el umbral de su
+    tipo en las métricas con escala propia (p. ej. líneas de código), como en
+    ``find_problematic_entities``, tanto con el perfil activo como con ``profile``.
 
     Args:
         results: Resultados del análisis del proyecto
         metric_name: Nombre de la métrica a evaluar
-        level: Nivel de threshold ("low", "medium", "high", "very_high")
-        profile: Perfil de umbrales (None para usar el perfil activo)
+        level: **Clave del umbral** que debe alcanzar el valor (``valor >= umbral``):
+            ``"low"`` (complejidad Media o más), ``"medium"`` (Alta o más) o
+            ``"high"`` (Muy Alta). ``"very_high"`` es un alias de ``"high"``. Así,
+            ``--fail-on high`` equivale a ``level="medium"``.
+        profile: Perfil de umbrales (None para usar el perfil activo). Nunca cambia
+            el perfil activo de ``ThresholdConfig``.
 
     Returns:
         Lista de diccionarios ``{entity, file_path, metric_value}``, de mayor a menor
         valor de la métrica
+
+    Raises:
+        ValueError: Si ``level`` no es un nivel válido.
     """
     threshold_for = entity_threshold_resolver(metric_name, level, profile)
     entities_with_file: list[dict[str, Any]] = []
@@ -141,7 +148,22 @@ def build_issue_classifier() -> Callable[[EntityAnalysisResult], dict[str, tuple
         for metric_name in registered_metrics()
     }
 
+    def _resolvers_for(metric_name: str):
+        pair = resolvers.get(metric_name)
+        if pair is None:
+            pair = (
+                entity_threshold_resolver(metric_name, "medium", None),
+                entity_threshold_resolver(metric_name, "high", None),
+            )
+            resolvers[metric_name] = pair
+        return pair
+
     def classify(entity: EntityAnalysisResult) -> dict[str, tuple[float, str]]:
+        raw = getattr(entity.metrics, "metrics", None)
+        if isinstance(raw, dict):
+            for metric_name in raw:
+                if isinstance(metric_name, str) and metric_name not in resolvers:
+                    _resolvers_for(metric_name)
         issues: dict[str, tuple[float, str]] = {}
         for metric_name, (medium_for, high_for) in resolvers.items():
             if not is_evaluated(entity, metric_name):

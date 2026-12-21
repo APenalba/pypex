@@ -29,6 +29,7 @@ from pypex.core import _aggregation, _problems, _quality_reports
 from pypex.core._metric_values import extract_metric_scalar
 from pypex.core._recommendations import METRIC_LABELS
 from pypex.core.results import EntityAnalysisResult, ProjectAnalysisResult
+from pypex.metrics.thresholds import get_threshold_config
 from pypex.services.config_service import get_config
 from pypex.services.logging_service import get_logger
 
@@ -75,10 +76,16 @@ class ResultsProcessor:
         )
         logger.debug(f"Configuración cargada: threshold_profile={self._threshold_profile()}")
 
-    def _threshold_profile(self) -> str:
-        """Perfil de umbrales configurado (``strict``, ``normal`` o ``permissive``)."""
-        profile: str = self.config.get("thresholds_profile", "normal")
-        return profile
+    @staticmethod
+    def _threshold_profile() -> str:
+        """Perfil de umbrales activo (``strict``, ``normal`` o ``permissive``).
+
+        La única fuente de verdad es ``ThresholdConfig.active_profile``, el mismo perfil
+        con el que se escalan los umbrales: fijar ``thresholds_profile`` en la
+        configuración también lo activa (``ConfigService`` lo sincroniza), así que el
+        tipo de reporte y los umbrales nunca discrepan.
+        """
+        return get_threshold_config().active_profile
 
     def aggregate_metrics(
         self,
@@ -94,11 +101,17 @@ class ResultsProcessor:
             logger.error(f"Tipo de agregación no soportado: {aggregation_type}")
             raise ValueError(f"Tipo de agregación no soportado: {aggregation_type}")
 
+        resolved_types = (
+            entity_types
+            if entity_types is not None
+            else _aggregation.default_entity_types_for_metric(metric_name)
+        )
         return _aggregation.aggregate_metrics(
             results,
             metric_name,
             self.aggregation_functions[aggregation_type],
-            _entity_types_or_default(entity_types),
+            resolved_types,
+            prefer_module_sloc=entity_types is None and metric_name == "lines_of_code",
         )
 
     @staticmethod
@@ -153,12 +166,11 @@ class ResultsProcessor:
     ) -> dict[str, Any] | None:
         """Genera un reporte de calidad detallado basado en el threshold profile configurado.
 
-        El score (``overall_score``) cuenta cada entidad una sola vez, ponderada por el
-        nivel más grave que alcanza en alguna métrica: 1 si llega a VERY_HIGH
-        (``valor >= high``) y 0.5 si su peor nivel es HIGH (``valor >= medium``). Es la
-        misma base que el score básico (que cuenta 1 por entidad en HIGH o superior),
-        así que con los mismos umbrales nunca es menor que él y coinciden cuando todos
-        los problemas son graves. ``total_problems`` es el número de entidades
+        El score (``overall_score``) usa la misma fórmula que el básico
+        (``overall_quality_score``): cada entidad cuenta una sola vez, ponderada por el
+        nivel más grave que alcanza en alguna métrica (1 en VERY_HIGH, ``valor >=
+        high``; 0.5 si su peor nivel es HIGH, ``valor >= medium``). Con el mismo perfil
+        ambos scores son idénticos. ``total_problems`` es el número de entidades
         distintas con alguna métrica en VERY_HIGH.
 
         Returns:
@@ -204,14 +216,20 @@ class ResultsProcessor:
     def get_entities_by_threshold_level(
         results: ProjectAnalysisResult,
         metric_name: str,
-        level: str = "high",  # "low", "medium", "high", "very_high"
+        level: str = "high",
         profile: str | None = None,
     ) -> list[EntityAnalysisResult]:
-        """Obtiene entidades que superan un nivel específico de threshold para una métrica.
+        """Obtiene entidades que alcanzan un umbral de una métrica (``valor >= umbral``).
+
+        ``level`` es la **clave del umbral**, no el nivel de complejidad resultante:
+        ``"low"`` devuelve las entidades con complejidad Media o superior,
+        ``"medium"`` las de Alta o superior y ``"high"`` las de Muy Alta;
+        ``"very_high"`` es un alias de ``"high"``. Un nivel desconocido lanza
+        ``ValueError``.
 
         Los umbrales respetan el perfil activo (``strict``/``normal``/``permissive``)
-        salvo que se indique ``profile`` explícitamente. Las clases solo se evalúan con
-        métricas propias de clase.
+        salvo que se indique ``profile`` explícitamente (sin cambiar el activo). Las
+        clases solo se evalúan con métricas propias de clase.
         """
         return [
             info["entity"]
