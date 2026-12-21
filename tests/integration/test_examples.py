@@ -16,21 +16,9 @@ from types import ModuleType
 
 import pytest
 
-from pypex.metrics.thresholds import get_threshold_config
-from pypex.services.config_service import get_config
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES_DIR = REPO_ROOT / "examples"
 EXAMPLE_SCRIPTS = ("console_report.py", "json_report.py", "html_report.py")
-
-
-@pytest.fixture(autouse=True)
-def reset_global_state():
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
-    yield
-    get_config().reset_for_testing()
-    get_threshold_config().set_active_profile("normal")
 
 
 @pytest.fixture

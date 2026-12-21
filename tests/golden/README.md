@@ -23,15 +23,16 @@ que cambie hace fallar el test.
 
 | Ejemplo | Diferencia conocida |
 | --- | --- |
-| `comprehensions.py`: `evens`, `index_pairs`, `flatten`, `upper_triangle`, `unique_lengths`, `total_positive`; `shapes.py`: `total_area` | PyPex suma +1 por cada `if` de una comprensión, pero no sus `for`; radon suma también cada `for`. |
-| `functional.py`: `logged.wrapper`, `retry.decorator`, `retry.decorator.wrapper`, `make_counter.increment` | PyPex no reporta funciones anidadas como entidades; radon sí las reporta como closures. |
 | `control_flow.py`: `sum_until` | radon suma el `else` del bucle. |
 | `control_flow.py`: `safe_div` | radon suma el `else` de `try`. |
 | `control_flow.py`: `require_positive` | radon suma `assert`; PyPex no. |
+| `control_flow.py`: `dispatch` | PyPex suma +1 por cada alternativa en `case "stop" \| "halt"` (CC 4); radon suma +1 por el `case` (CC 3). |
 | `control_flow.py`: `handle_groups` | radon no recorre `try/except*` (CC 1); PyPex suma +1 por cada `except*` (CC 3). |
 | `functional.py`: `double` | PyPex reporta la lambda de módulo como función (CC 1); radon no la reporta. |
 
-Las funciones contenedoras (`logged`, `retry`, `make_counter`) coinciden con radon porque ninguno
+Tanto las comprensiones (`for` + `if`) como las funciones anidadas (closures como `logged.wrapper`,
+`retry.decorator.wrapper` y `make_counter.increment`) coinciden exactamente con radon. Las
+funciones contenedoras (`logged`, `retry`, `make_counter`) coinciden con radon porque ninguno
 suma a la función exterior las decisiones de sus funciones anidadas.
 
 Para mantener las líneas y claves de comparación, no se deben añadir definiciones dentro de `if` o

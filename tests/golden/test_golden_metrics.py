@@ -102,7 +102,7 @@ def _sort_entity_errors(entity: dict) -> dict:
 def test_cli_json_report_matches_analyzer(tmp_path, golden_snapshots, reset_config):
     report = tmp_path / "report.json"
     result = CliRunner().invoke(
-        analyze, [str(CORPUS_DIR), "--format", "json", "--output", str(report)]
+        analyze, [str(CORPUS_DIR), "--no-config", "--format", "json", "--output", str(report)]
     )
     assert result.exit_code == 0, result.output
     data = json.loads(report.read_text(encoding="utf-8"))

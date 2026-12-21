@@ -18,35 +18,22 @@ pytestmark = pytest.mark.golden
 ABSENT = "ausente"  # la herramienta no reporta esa entidad
 NO_VALUE = "sin valor"  # PyPex reporta la entidad pero la métrica falló
 
-COMPREHENSION = (
-    "PyPex suma +1 por cada if de una comprensión, pero no sus for; radon suma +1 por cada for"
-)
-NESTED_NOT_REPORTED = "PyPex no reporta funciones anidadas como entidades; radon sí (closures)"
 LOOP_ELSE = "radon suma +1 por el else de for/while; PyPex no"
 TRY_ELSE = "radon suma +1 por el else de try; PyPex no"
 ASSERT = "radon suma +1 por assert; PyPex no"
 MODULE_LAMBDA = "PyPex reporta la lambda de módulo como función; radon no la reporta"
 TRY_STAR = "radon no recorre try/except* (TryStar); PyPex suma +1 por cada except*"
+MATCH_OR = "PyPex suma +1 por cada alternativa de case con '|'; radon suma +1 por el case"
 
 KNOWN_DIFFERENCES: dict[tuple[str, str, int], tuple[int | str, int | str, str]] = {
-    ("comprehensions.py", "evens", 4): (2, 3, COMPREHENSION),
-    ("comprehensions.py", "index_pairs", 8): (3, 5, COMPREHENSION),
-    ("comprehensions.py", "flatten", 12): (1, 3, COMPREHENSION),
-    ("comprehensions.py", "upper_triangle", 16): (2, 4, COMPREHENSION),
-    ("comprehensions.py", "unique_lengths", 20): (1, 2, COMPREHENSION),
-    ("comprehensions.py", "total_positive", 24): (2, 3, COMPREHENSION),
-    ("shapes.py", "total_area", 80): (2, 3, COMPREHENSION),
     ("control_flow.py", "sum_until", 19): (4, 5, LOOP_ELSE),
     ("control_flow.py", "safe_div", 43): (3, 4, TRY_ELSE),
     ("control_flow.py", "require_positive", 75): (1, 2, ASSERT),
+    ("control_flow.py", "dispatch", 80): (4, 3, MATCH_OR),
     ("control_flow.py", "handle_groups", 94): (3, 1, TRY_STAR),
     ("functional.py", "double", 5): (1, ABSENT, MODULE_LAMBDA),
-    ("functional.py", "logged.wrapper", 10): (ABSENT, 2, NESTED_NOT_REPORTED),
-    ("functional.py", "retry.decorator", 19): (ABSENT, 1, NESTED_NOT_REPORTED),
-    ("functional.py", "retry.decorator.wrapper", 20): (ABSENT, 3, NESTED_NOT_REPORTED),
-    ("functional.py", "make_counter.increment", 46): (ABSENT, 2, NESTED_NOT_REPORTED),
 }
-MIN_EXACT_MATCHES = 30  # hoy hay 33
+MIN_EXACT_MATCHES = 40  # ahora hay 44 coincidencias exactas (comprensiones y closures incluidos)
 
 
 def _definition_lines(source: str) -> dict[int, int]:
@@ -71,12 +58,15 @@ def _pypex_values(result) -> dict[tuple[str, str, int], int | str]:
             key = (file_name, qualname, def_lines.get(start, start))
             values[key] = NO_VALUE if cc is None else int(cc)
 
+        def visit(entity, prefix: str = "") -> None:
+            qualname = f"{prefix}.{entity.name}" if prefix else entity.name
+            if entity.entity_type != "class":
+                add(qualname, entity)
+            for child in entity.children:
+                visit(child, qualname)
+
         for entity in file_result.entities:
-            if entity.entity_type == "class":
-                for method in entity.children:
-                    add(f"{entity.name}.{method.name}", method)
-            else:
-                add(entity.name, entity)
+            visit(entity)
     return values
 
 
