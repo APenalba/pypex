@@ -40,8 +40,10 @@ Ejemplos de uso:
     pypex thresholds
 """
 
+import io
 import logging
 import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -208,7 +210,27 @@ def validate_metrics_list(metrics: list[str], exclude_metrics: list[str]) -> lis
     return final_metrics
 
 
-@click.group()
+def _ensure_utf8_stdio() -> None:
+    """Reconfigura stdout/stderr a UTF-8 si usan una codificación heredada (p. ej. cp1252 en Windows)."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            encoding = (stream.encoding or "").lower().replace("_", "-")
+            if encoding != "utf-8":
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except (AttributeError, OSError, ValueError):
+                    pass
+
+
+class _Utf8Group(click.Group):
+    """Grupo Click que garantiza salida UTF-8 antes de imprimir ayuda o ejecutar comandos."""
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        _ensure_utf8_stdio()
+        return super().main(*args, **kwargs)
+
+
+@click.group(cls=_Utf8Group)
 @click.version_option(version=__version__)
 @click.option(
     "--verbose",

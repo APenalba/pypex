@@ -677,7 +677,7 @@ class TestVerboseMode:
         out = _render(project, verbosity="verbose", show_entities=True)
         for text in (
             "✅ good.py",
-            "Ruta: pkg/good.py",
+            f"Ruta: {Path('pkg/good.py')}",
             "Tamaño: 120 bytes | Líneas: 40",
             "Métricas: CC: 4, CogC: 2",
             "⚠️ bad.py",
@@ -1111,3 +1111,14 @@ def test_console_sanitizes_control_characters_in_filenames():
     assert "\x1b" not in output
     assert "\x01" not in output
     assert "\\x1b" in output
+
+
+def test_console_reporter_handles_non_utf8_cp1252_stream():
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    reporter = ConsoleReporter(output_stream=stream, use_colors=False, width=WIDTH)
+    reporter.generate_report(_project(_good(), _bad(), _broken()), verbosity="normal")
+    stream.flush()
+    decoded = raw.getvalue().decode("cp1252")
+    assert "Reporte de análisis PyPex" in decoded
+    assert "Calidad" in decoded or "calidad" in decoded

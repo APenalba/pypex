@@ -321,8 +321,13 @@ class ConsoleReporter:
     # Métodos de salida
 
     def print(self, text: str = "") -> None:
-        """Imprime texto en el stream de salida."""
-        print(text, file=self.output)
+        """Imprime texto en el stream de salida (tolerando streams no UTF-8 como cp1252)."""
+        try:
+            print(text, file=self.output)
+        except UnicodeEncodeError:
+            encoding = getattr(self.output, "encoding", None) or "ascii"
+            safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+            print(safe, file=self.output)
 
     def print_success(self, message: str) -> None:
         """Imprime un mensaje de éxito."""
